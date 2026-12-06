@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "logiquery"
-version = "0.1.0"
+version = "0.2.0"
 description = "AI data-analyst agent that answers logistics questions with validated, read-only SQL"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,10 +13,14 @@ dependencies = [
     "faker>=30",
     "python-dotenv>=1.0",
     "pyyaml>=6.0",
+    "google-genai>=1.30",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+
+[project.scripts]
+logiquery = "logiquery.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["backend"]

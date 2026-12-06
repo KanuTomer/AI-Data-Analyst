@@ -1,0 +1,108 @@
+"""Command line:  logiquery ask "question"   |   logiquery dev"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import yaml
+
+from .agent import Agent, AgentAnswer, to_jsonable
+from .compare import results_match
+from .db import PROJECT_ROOT
+from .gemini_client import GeminiClient
+from .safe_query import run_safe_query
+
+DEV_QUESTIONS = PROJECT_ROOT / "eval" / "dev_questions.yaml"
+
+
+def format_table(columns: list[str], rows: list[tuple], limit: int = 15) -> str:
+    shown = [[str(to_jsonable(v)) for v in row] for row in rows[:limit]]
+    widths = [max([len(c)] + [len(r[i]) for r in shown]) for i, c in enumerate(columns)]
+    line = lambda cells: "  " + " | ".join(c.ljust(w) for c, w in zip(cells, widths))  # noqa: E731
+    out = [line(columns), "  " + "-+-".join("-" * w for w in widths)] + [line(r) for r in shown]
+    if len(rows) > limit:
+        out.append(f"  ... {len(rows) - limit} more rows")
+    return "\n".join(out)
+
+
+def stats(a: AgentAnswer) -> str:
+    return (f"{a.model} | {a.llm_calls} model calls, {a.sql_attempts} queries "
+            f"({a.failed_queries} failed) | {a.input_tokens + a.output_tokens:,} tokens "
+            f"| {a.elapsed_ms / 1000:.1f} s")
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    agent = Agent(GeminiClient(model=args.model))
+    a = agent.ask(args.question, question_id="cli")
+    print(f"\n[{a.status}] {a.answer}\n")
+    if a.result is not None and a.result.ok and a.result.columns:
+        print(format_table(a.result.columns, a.result.rows) + "\n")
+    if a.sql:
+        print("SQL:\n  " + a.sql.strip().replace("\n", "\n  ") + "\n")
+    if args.trace:
+        print("Trace:")
+        for step in a.trace:
+            print(f"  - {step}")
+        print()
+    print(stats(a))
+    return 0 if a.status in ("answered", "cannot_answer", "refused") else 1
+
+
+def cmd_dev(args: argparse.Namespace) -> int:
+    questions = yaml.safe_load(Path(args.file).read_text(encoding="utf-8"))
+    if args.only:
+        questions = [q for q in questions if q["id"] in args.only]
+    agent = Agent(GeminiClient(model=args.model))
+    passed, tokens, seconds = 0, 0, 0.0
+
+    for q in questions:
+        a = agent.ask(q["question"], question_id=q["id"])
+        expected_status = q.get("expect_status", "answered")
+        ok = a.status == expected_status
+        detail = ""
+        if ok and expected_status == "answered":
+            ref = run_safe_query(q["sql"], question_id=f"{q['id']}:reference")
+            got = a.result.rows if a.result is not None and a.result.ok else []
+            ok = ref.ok and results_match(ref.rows, got)
+            if not ok:
+                detail = (f"  expected rows: {[tuple(map(to_jsonable, r)) for r in ref.rows[:5]]}\n"
+                          f"  agent rows:    {[tuple(map(to_jsonable, r)) for r in got[:5]]}\n")
+        passed += ok
+        tokens += a.input_tokens + a.output_tokens
+        seconds += a.elapsed_ms / 1000
+        print(f"[{'PASS' if ok else 'FAIL'}] {q['id']} ({q.get('level', '-')}) "
+              f"status={a.status} | {stats(a)}")
+        print(f"  Q: {q['question']}\n  A: {a.answer}")
+        if a.sql:
+            print("  SQL: " + " ".join(a.sql.split()))
+        print(detail)
+
+    n = len(questions)
+    print(f"Passed {passed}/{n} | {tokens:,} tokens in total | {seconds / max(n, 1):.1f} s per question on average")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(prog="logiquery", description="Ask the LogiQuery agent questions.")
+    parser.add_argument("--model", help="Override GEMINI_MODEL for this run.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    ask = sub.add_parser("ask", help="Answer one question.")
+    ask.add_argument("question")
+    ask.add_argument("--trace", action="store_true", help="Show every tool call.")
+    ask.set_defaults(func=cmd_ask)
+
+    dev = sub.add_parser("dev", help="Run the development questions and check the results.")
+    dev.add_argument("--file", default=str(DEV_QUESTIONS))
+    dev.add_argument("--only", nargs="+", metavar="ID", help="Run only these question ids.")
+    dev.set_defaults(func=cmd_dev)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

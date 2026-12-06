@@ -36,6 +36,16 @@ def connect_ro(**kwargs) -> psycopg.Connection:
     return psycopg.connect(ro_url(), connect_timeout=5, **kwargs)
 
 
-def log_path() -> Path:
-    path = Path(os.getenv("LOGIQUERY_LOG_PATH", "logs/queries.jsonl"))
+def _path_from_env(name: str, default: str) -> Path:
+    path = Path(os.getenv(name, default))
     return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def log_path() -> Path:
+    """Every SQL attempt, written by the safe query tool."""
+    return _path_from_env("LOGIQUERY_LOG_PATH", "logs/queries.jsonl")
+
+
+def agent_log_path() -> Path:
+    """One line per question answered by the agent."""
+    return _path_from_env("LOGIQUERY_AGENT_LOG_PATH", "logs/agent.jsonl")
