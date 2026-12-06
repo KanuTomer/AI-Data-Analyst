@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -20,9 +21,17 @@ from .agent import PRESETS, Agent, AgentAnswer, to_jsonable
 from .compare import results_match
 from .db import PROJECT_ROOT
 from .gemini_client import GeminiClient
+from .openai_client import REASONING_EFFORTS, OpenAIClient
 from .safe_query import run_safe_query
 
 DEV_QUESTIONS = PROJECT_ROOT / "eval" / "dev_questions.yaml"
+
+
+def make_llm(args: argparse.Namespace):
+    provider = args.provider or os.getenv("LLM_PROVIDER") or "openai"
+    if provider == "gemini":
+        return GeminiClient(model=args.model)
+    return OpenAIClient(model=args.model, api=args.openai_api, reasoning_effort=args.reasoning)
 
 
 def format_table(columns: list[str], rows: list[tuple], limit: int = 15) -> str:
@@ -42,7 +51,7 @@ def stats(a: AgentAnswer) -> str:
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
-    agent = Agent(GeminiClient(model=args.model), PRESETS[args.config])
+    agent = Agent(make_llm(args), PRESETS[args.config])
     a = agent.ask(args.question, question_id="cli")
     print(f"\n[{a.status}] {a.answer}\n")
     if a.result is not None and a.result.ok and a.result.columns:
@@ -62,7 +71,7 @@ def cmd_dev(args: argparse.Namespace) -> int:
     questions = yaml.safe_load(Path(args.file).read_text(encoding="utf-8"))
     if args.only:
         questions = [q for q in questions if q["id"] in args.only]
-    agent = Agent(GeminiClient(model=args.model), PRESETS[args.config])
+    agent = Agent(make_llm(args), PRESETS[args.config])
     passed, tokens, seconds = 0, 0, 0.0
 
     for q in questions:
@@ -93,8 +102,8 @@ def cmd_dev(args: argparse.Namespace) -> int:
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
-    llm = GeminiClient(model=args.model)
-    print(f"Running config {args.config!r} on the {args.split} split with {llm.model}...")
+    llm = make_llm(args)
+    print(f"Running config {args.config!r} on the {args.split} split with {getattr(llm, 'label', llm.model)}...")
     path = benchmark.run_benchmark(llm, args.config, args.split, args.only)
     print(f"Saved {path.relative_to(benchmark.PROJECT_ROOT)}\n")
     print(benchmark.format_summary(benchmark.score_run(path)))
@@ -114,7 +123,13 @@ def cmd_report(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(prog="logiquery", description="Ask the LogiQuery agent questions.")
-    parser.add_argument("--model", help="Override GEMINI_MODEL for this run.")
+    parser.add_argument("--provider", choices=["openai", "gemini"],
+                        help="LLM provider (default: LLM_PROVIDER in .env, else openai).")
+    parser.add_argument("--model", help="Override the provider's default model for this run.")
+    parser.add_argument("--reasoning", choices=REASONING_EFFORTS,
+                        help="OpenAI reasoning effort (default: OPENAI_REASONING_EFFORT in .env, else low).")
+    parser.add_argument("--openai-api", choices=["responses", "chat"],
+                        help="OpenAI API (default: OPENAI_API_MODE in .env, else responses).")
     parser.add_argument("--config", choices=list(PRESETS), default="selection",
                         help="Agent configuration (ablation step). Default: selection.")
     sub = parser.add_subparsers(dest="command", required=True)
