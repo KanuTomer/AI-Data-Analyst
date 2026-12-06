@@ -1,0 +1,21 @@
+# Local development database. Credentials here are dev-only and never used in deployment.
+services:
+  db:
+    image: postgres:17
+    container_name: logiquery-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: logiquery
+    ports:
+      - "5433:5432" # 5433 on the host so it doesn't clash with a locally installed Postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d logiquery"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:
