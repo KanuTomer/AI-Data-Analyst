@@ -41,6 +41,7 @@ class ModelTurn:
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
+    waited_s: float = 0.0  # time spent waiting on rate limits, excluded from latency
 
 
 class LLMError(RuntimeError):

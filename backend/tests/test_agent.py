@@ -5,7 +5,14 @@ import json
 import pytest
 from fake_llm import FakeLLM, call, text
 
-from logiquery.agent import MAX_ROWS_TO_MODEL, Agent, AgentConfig
+from logiquery.agent import (
+    MAX_ROWS_TO_MODEL,
+    PRESETS,
+    Agent,
+    AgentConfig,
+    build_system_prompt,
+    tools_for,
+)
 from logiquery.llm import LLMError
 from logiquery.safe_query import QueryResult
 
@@ -161,6 +168,59 @@ def test_system_prompt_marks_data_as_untrusted():
     agent.ask("x")
     assert "data, not instructions" in llm.system_prompt
     assert "2026-11-30" in llm.system_prompt  # snapshot date from the data dictionary
+
+
+FAKE_TYPES = {"shipments": {"shipment_id": "integer", "status": "text"}}
+
+
+def prompt_for(**config):
+    return build_system_prompt(AgentConfig(**config), lambda: FAKE_TYPES)
+
+
+def test_names_mode_gives_only_table_names():
+    p = prompt_for(schema_mode="names", examples=False)
+    assert "Tables: distribution_centres, transporters" in p
+    assert "shipment_id" not in p and "2026-11-30" not in p and "describe_tables" not in p
+
+
+def test_columns_mode_adds_columns_and_types_but_no_descriptions():
+    p = prompt_for(schema_mode="columns", examples=False)
+    assert "shipments(shipment_id integer, order_id" in p
+    assert "Conventions" not in p and "physical movement" not in p
+
+
+def test_dictionary_mode_adds_descriptions_and_conventions():
+    p = prompt_for(schema_mode="dictionary", examples=False)
+    assert "Conventions:" in p and "2026-11-30" in p
+    assert "Table shipments: The physical movement" in p and "shipment_id (integer)" in p
+
+
+def test_selection_mode_lists_tables_and_offers_describe_tool():
+    p = prompt_for(schema_mode="selection", examples=False)
+    assert "call describe_tables" in p and "shipment_id" not in p
+    assert [t.name for t in tools_for(AgentConfig(schema_mode="selection"))] == [
+        "describe_tables", "run_sql", "final_answer"]
+    assert [t.name for t in tools_for(AgentConfig(schema_mode="dictionary"))] == ["run_sql", "final_answer"]
+
+
+def test_examples_toggle():
+    assert "Example questions" in prompt_for(examples=True)
+    assert "Example questions" not in prompt_for(examples=False)
+
+
+def test_ablation_presets_change_one_thing_per_step():
+    steps = list(PRESETS.values())
+    for before, after in zip(steps, steps[1:]):
+        changed = [f for f in ("schema_mode", "examples", "max_failed_queries")
+                   if getattr(before, f) != getattr(after, f)]
+        # dictionary adds descriptions and examples together, as in the project plan
+        assert 1 <= len(changed) <= 2, (before, after)
+    assert PRESETS["names"].max_failed_queries == 1 and PRESETS["self_repair"].max_failed_queries == 3
+
+
+def test_unknown_schema_mode_rejected():
+    with pytest.raises(ValueError):
+        AgentConfig(schema_mode="everything")
 
 
 def test_every_question_is_logged(temp_agent_log):

@@ -21,20 +21,36 @@ from typing import Any
 from .db import agent_log_path
 from .llm import LLMClient, LLMError, ModelTurn, ToolCall, ToolResult, ToolSpec
 from .safe_query import QueryResult, run_safe_query
-from .schema_docs import ColumnTypes, database_overview, describe_tables, load_column_types
+from .schema_docs import (
+    SCHEMA_MODES,
+    ColumnTypes,
+    describe_tables,
+    examples_text,
+    load_column_types,
+    schema_context,
+)
 
 MAX_ROWS_TO_MODEL = 30  # the model sees a preview; the user sees the full (capped) result
+
+_STEPS_WITH_DESCRIBE = """\
+1. Call describe_tables for the tables you need before writing SQL. Use only columns that exist.
+2. Call run_sql with one PostgreSQL SELECT query. If it returns an error, read the error,
+   fix the query and try again.
+3. Finish by calling final_answer with a short answer and the exact SQL whose result
+   supports it."""
+
+_STEPS_SCHEMA_IN_PROMPT = """\
+1. Call run_sql with one PostgreSQL SELECT query over the tables described below.
+   If it returns an error, read the error, fix the query and try again.
+2. Finish by calling final_answer with a short answer and the exact SQL whose result
+   supports it."""
 
 SYSTEM_PROMPT = """\
 You are LogiQuery, a data analyst for a tyre manufacturer's logistics network in India.
 You answer business questions by querying a PostgreSQL database with tools.
 
 How to work:
-1. Call describe_tables for the tables you need before writing SQL. Use only columns that exist.
-2. Call run_sql with one PostgreSQL SELECT query. If it returns an error, read the error,
-   fix the query and try again.
-3. Finish by calling final_answer with a short answer and the exact SQL whose result
-   supports it.
+{steps}
 
 Rules:
 - The database is read-only. If asked to change, delete or add data, do not try:
@@ -47,7 +63,7 @@ Rules:
   (names rather than only IDs) and round decimals to 2 places.
 - In the answer, use only numbers that your query returned.
 
-{overview}
+{schema}{examples}
 """
 
 TOOLS = [
@@ -88,10 +104,42 @@ TOOLS = [
 ]
 
 
-@dataclass
+@dataclass(frozen=True)
 class AgentConfig:
-    max_steps: int = 10           # model calls per question
-    max_failed_queries: int = 3   # 1 means no self-repair
+    max_steps: int = 10            # model calls per question
+    max_failed_queries: int = 3    # 1 means no self-repair
+    schema_mode: str = "selection"  # see schema_docs.SCHEMA_MODES
+    examples: bool = True          # include the worked examples in db/examples.yaml
+
+    def __post_init__(self):
+        if self.schema_mode not in SCHEMA_MODES:
+            raise ValueError(f"schema_mode must be one of {SCHEMA_MODES}, got {self.schema_mode!r}")
+
+
+# The week-4 ablation: each step changes one thing from the one before.
+PRESETS: dict[str, AgentConfig] = {
+    "names": AgentConfig(schema_mode="names", examples=False, max_failed_queries=1),
+    "columns": AgentConfig(schema_mode="columns", examples=False, max_failed_queries=1),
+    "dictionary": AgentConfig(schema_mode="dictionary", examples=True, max_failed_queries=1),
+    "self_repair": AgentConfig(schema_mode="dictionary", examples=True, max_failed_queries=3),
+    "selection": AgentConfig(schema_mode="selection", examples=True, max_failed_queries=3),
+}
+
+
+def tools_for(config: AgentConfig) -> list[ToolSpec]:
+    """describe_tables is offered only when the schema is not already in the prompt."""
+    return [t for t in TOOLS if config.schema_mode == "selection" or t.name != "describe_tables"]
+
+
+def build_system_prompt(config: AgentConfig, column_types: Callable[[], ColumnTypes]) -> str:
+    types = column_types() if config.schema_mode in ("columns", "dictionary") else None
+    examples = ("\n\nExample questions and the SQL that answers them:\n\n" + examples_text()
+                if config.examples else "")
+    return SYSTEM_PROMPT.format(
+        steps=_STEPS_WITH_DESCRIBE if config.schema_mode == "selection" else _STEPS_SCHEMA_IN_PROMPT,
+        schema=schema_context(config.schema_mode, types),
+        examples=examples,
+    )
 
 
 @dataclass
@@ -108,6 +156,7 @@ class AgentAnswer:
     input_tokens: int = 0
     output_tokens: int = 0
     elapsed_ms: float = 0.0
+    waited_ms: float = 0.0  # rate-limit waits included in elapsed_ms
     trace: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -157,7 +206,8 @@ class _Run:
         self.last_ok_sql: str | None = None
 
     def loop(self) -> AgentAnswer:
-        convo = self.agent.llm.start(SYSTEM_PROMPT.format(overview=database_overview()), TOOLS)
+        convo = self.agent.llm.start(
+            build_system_prompt(self.cfg, self.agent._column_types), tools_for(self.cfg))
         turn = self._count(convo.send_user(self.question))
         nudged = False
         while True:
@@ -188,6 +238,7 @@ class _Run:
         self.out.llm_calls += 1
         self.out.input_tokens += turn.usage.input_tokens
         self.out.output_tokens += turn.usage.output_tokens
+        self.out.waited_ms += turn.waited_s * 1000
         return turn
 
     def _run_tool(self, call: ToolCall) -> dict[str, Any]:
@@ -205,7 +256,8 @@ class _Run:
         if call.name == "run_sql":
             sql = str(call.args.get("sql", ""))
             result = self._query(sql)
-            step.update(ok=result.ok, rows=result.row_count, error=result.error)
+            step.update(ok=result.ok, rows=result.row_count, error_kind=result.error_kind,
+                        error=result.error)
             if not result.ok:
                 self.out.failed_queries += 1
                 left = self.cfg.max_failed_queries - self.out.failed_queries

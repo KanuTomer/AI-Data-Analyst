@@ -1,4 +1,11 @@
-"""Command line:  logiquery ask "question"   |   logiquery dev"""
+"""Command line:
+
+    logiquery ask "question" [--trace]           answer one question
+    logiquery dev                                run the 10 development questions
+    logiquery bench --config names --split tune  run and score the benchmark
+    logiquery score eval/runs/<run>.jsonl        re-score a saved run (no model calls)
+    logiquery report                             table of all scored runs
+"""
 
 from __future__ import annotations
 
@@ -8,7 +15,8 @@ from pathlib import Path
 
 import yaml
 
-from .agent import Agent, AgentAnswer, to_jsonable
+from . import benchmark
+from .agent import PRESETS, Agent, AgentAnswer, to_jsonable
 from .compare import results_match
 from .db import PROJECT_ROOT
 from .gemini_client import GeminiClient
@@ -34,7 +42,7 @@ def stats(a: AgentAnswer) -> str:
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
-    agent = Agent(GeminiClient(model=args.model))
+    agent = Agent(GeminiClient(model=args.model), PRESETS[args.config])
     a = agent.ask(args.question, question_id="cli")
     print(f"\n[{a.status}] {a.answer}\n")
     if a.result is not None and a.result.ok and a.result.columns:
@@ -54,7 +62,7 @@ def cmd_dev(args: argparse.Namespace) -> int:
     questions = yaml.safe_load(Path(args.file).read_text(encoding="utf-8"))
     if args.only:
         questions = [q for q in questions if q["id"] in args.only]
-    agent = Agent(GeminiClient(model=args.model))
+    agent = Agent(GeminiClient(model=args.model), PRESETS[args.config])
     passed, tokens, seconds = 0, 0, 0.0
 
     for q in questions:
@@ -84,10 +92,31 @@ def cmd_dev(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bench(args: argparse.Namespace) -> int:
+    llm = GeminiClient(model=args.model)
+    print(f"Running config {args.config!r} on the {args.split} split with {llm.model}...")
+    path = benchmark.run_benchmark(llm, args.config, args.split, args.only)
+    print(f"Saved {path.relative_to(benchmark.PROJECT_ROOT)}\n")
+    print(benchmark.format_summary(benchmark.score_run(path)))
+    return 0
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    print(benchmark.format_summary(benchmark.score_run(Path(args.run))))
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    print(benchmark.report_table())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(prog="logiquery", description="Ask the LogiQuery agent questions.")
     parser.add_argument("--model", help="Override GEMINI_MODEL for this run.")
+    parser.add_argument("--config", choices=list(PRESETS), default="selection",
+                        help="Agent configuration (ablation step). Default: selection.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     ask = sub.add_parser("ask", help="Answer one question.")
@@ -99,6 +128,18 @@ def main(argv: list[str] | None = None) -> int:
     dev.add_argument("--file", default=str(DEV_QUESTIONS))
     dev.add_argument("--only", nargs="+", metavar="ID", help="Run only these question ids.")
     dev.set_defaults(func=cmd_dev)
+
+    bench = sub.add_parser("bench", help="Run and score the benchmark with one config.")
+    bench.add_argument("--split", choices=["tune", "holdout", "all"], default="tune")
+    bench.add_argument("--only", nargs="+", metavar="ID", help="Run only these question ids.")
+    bench.set_defaults(func=cmd_bench)
+
+    score = sub.add_parser("score", help="Re-score a saved benchmark run without calling the model.")
+    score.add_argument("run", help="Path to a run .jsonl file in eval/runs.")
+    score.set_defaults(func=cmd_score)
+
+    report = sub.add_parser("report", help="Markdown table of all scored runs.")
+    report.set_defaults(func=cmd_report)
 
     args = parser.parse_args(argv)
     return args.func(args)

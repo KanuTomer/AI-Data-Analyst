@@ -65,7 +65,7 @@ def test_reads_retry_delay_from_retry_info_and_message():
 
 def test_waits_as_asked_then_succeeds(no_sleep):
     turn = conversation([rate_limit_error(delay="7s"), response_with(types.Part(text="ok"))]).send_user("q")
-    assert turn.text == "ok" and no_sleep == [8.0]
+    assert turn.text == "ok" and no_sleep == [8.0] and turn.waited_s == 8.0
 
 
 def test_daily_quota_is_not_retried(no_sleep):

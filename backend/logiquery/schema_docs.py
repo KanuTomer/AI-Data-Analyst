@@ -10,6 +10,14 @@ import yaml
 from .db import PROJECT_ROOT, connect_ro
 
 DICTIONARY_PATH = PROJECT_ROOT / "db" / "data_dictionary.yaml"
+EXAMPLES_PATH = PROJECT_ROOT / "db" / "examples.yaml"
+
+# How much schema the agent gets up front (the week-4 ablation steps):
+#   names      - table names only
+#   columns    - every table's columns and types
+#   dictionary - columns, types, plain-English descriptions and conventions
+#   selection  - overview and table list; the agent fetches columns per table with a tool
+SCHEMA_MODES = ("names", "columns", "dictionary", "selection")
 
 ColumnTypes = dict[str, dict[str, str]]  # table -> column -> Postgres type
 
@@ -46,6 +54,34 @@ def database_overview() -> str:
     lines += ["", "Tables (call describe_tables for their columns):"]
     lines += [f"- {name}: {t['description']}" for name, t in d["tables"].items()]
     return "\n".join(lines)
+
+
+def schema_context(mode: str, column_types: ColumnTypes | None = None) -> str:
+    """The schema section of the system prompt for a given ablation mode."""
+    d = load_dictionary()
+    tables = list(d["tables"])
+    if mode == "names":
+        return "Tables: " + ", ".join(tables)
+    if mode == "columns":
+        column_types = column_types or {}
+        return "Tables and columns:\n" + "\n".join(
+            f"- {t}(" + ", ".join(f"{c} {column_types.get(t, {}).get(c, '')}".strip()
+                                  for c in d["tables"][t]["columns"]) + ")"
+            for t in tables)
+    if mode == "dictionary":
+        conventions = "\n".join(f"- {c}" for c in d["conventions"])
+        return (f"Database: {d['database'].strip()}\n\nConventions:\n{conventions}\n\n"
+                + describe_tables(tables, column_types))
+    if mode == "selection":
+        return database_overview()
+    raise ValueError(f"Unknown schema mode {mode!r}; expected one of {SCHEMA_MODES}.")
+
+
+@lru_cache(maxsize=1)
+def examples_text() -> str:
+    with EXAMPLES_PATH.open(encoding="utf-8") as f:
+        examples = yaml.safe_load(f)
+    return "\n\n".join(f"Question: {e['question']}\nSQL:\n{e['sql'].strip()}" for e in examples)
 
 
 def describe_tables(names: list[str], column_types: ColumnTypes | None = None) -> str:

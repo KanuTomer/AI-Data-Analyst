@@ -1,0 +1,42 @@
+# Worked question -> SQL examples shown to the agent (few-shot prompting).
+# They demonstrate the conventions in data_dictionary.yaml. Keep them different
+# from every question in eval/benchmark.yaml, or the benchmark would leak.
+
+- question: Which 3 destination cities had the most late deliveries?
+  sql: |
+    SELECT r.destination_city, count(*) AS late_deliveries
+    FROM shipments s
+    JOIN orders o USING (order_id)
+    JOIN routes r USING (route_id)
+    WHERE s.status = 'delivered' AND s.delivered_at::date > o.promised_delivery_date
+    GROUP BY r.destination_city
+    ORDER BY late_deliveries DESC
+    LIMIT 3
+
+- question: What is the average delivery time in days for each origin distribution centre?
+  sql: |
+    SELECT dc.name AS distribution_centre,
+           round(avg(extract(epoch FROM s.delivered_at - s.dispatched_at) / 86400)::numeric, 2) AS avg_delivery_days
+    FROM shipments s
+    JOIN routes r USING (route_id)
+    JOIN distribution_centres dc ON dc.dc_id = r.origin_dc_id
+    WHERE s.status = 'delivered'
+    GROUP BY dc.name
+    ORDER BY avg_delivery_days
+
+- question: What was the freight cost per tonne for each product category, for shipments dispatched in 2025?
+  sql: |
+    SELECT o.product_category,
+           round(sum(s.freight_cost_inr) / sum(o.weight_tonnes), 2) AS inr_per_tonne
+    FROM shipments s
+    JOIN orders o USING (order_id)
+    WHERE s.status <> 'cancelled'
+      AND s.dispatched_at >= '2025-01-01' AND s.dispatched_at < '2026-01-01'
+    GROUP BY o.product_category
+    ORDER BY inr_per_tonne DESC
+
+- question: How many orders were placed in the last 30 days?
+  sql: |
+    SELECT count(*) AS orders_last_30_days
+    FROM orders
+    WHERE order_date > DATE '2026-11-30' - 30

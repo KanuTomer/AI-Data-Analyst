@@ -87,21 +87,24 @@ class GeminiConversation:
         self._contents.append(types.Content(role="user", parts=parts))
         return self._generate()
 
-    def _call_api(self) -> types.GenerateContentResponse:
+    def _call_api(self) -> tuple[types.GenerateContentResponse, float]:
+        waited = 0.0
         for attempt in range(_MAX_RATE_LIMIT_WAITS + 1):
             try:
-                return self._client.models.generate_content(
+                response = self._client.models.generate_content(
                     model=self._model, contents=self._contents, config=self._config)
+                return response, waited
             except errors.APIError as e:
                 if e.code != 429 or attempt == _MAX_RATE_LIMIT_WAITS or _is_daily_quota(e):
                     raise LLMError(f"Gemini API error {e.code}: {e.message}") from e
                 wait = min((_retry_delay_seconds(e) or 15.0) + 1.0, _MAX_WAIT_S)
                 print(f"  (rate limited by Gemini, waiting {wait:.0f} s)", file=sys.stderr, flush=True)
                 time.sleep(wait)
+                waited += wait
         raise AssertionError("unreachable")
 
     def _generate(self) -> ModelTurn:
-        response = self._call_api()
+        response, waited = self._call_api()
 
         candidate = response.candidates[0] if response.candidates else None
         if candidate is None or candidate.content is None or not candidate.content.parts:
@@ -122,4 +125,4 @@ class GeminiConversation:
             input_tokens=(meta.prompt_token_count or 0) if meta else 0,
             output_tokens=((meta.candidates_token_count or 0) + (meta.thoughts_token_count or 0)) if meta else 0,
         )
-        return ModelTurn(text=text, tool_calls=calls, usage=usage)
+        return ModelTurn(text=text, tool_calls=calls, usage=usage, waited_s=waited)
