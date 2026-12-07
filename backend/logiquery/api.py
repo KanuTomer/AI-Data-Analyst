@@ -1,0 +1,105 @@
+"""Web API for the agent.
+
+    uvicorn logiquery.api:app --reload --port 8000
+
+POST /api/ask     {"question": "..."} -> answer, status, SQL, result table, stats
+GET  /api/health  database and model status
+"""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from typing import Any
+
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, field_validator
+
+from . import __version__
+from .agent import Agent, to_jsonable
+from .db import connect_ro
+from .providers import create_llm
+
+MAX_ROWS_TO_BROWSER = 200  # the table shows a preview; the full result is capped at 1,000 rows anyway
+MAX_QUESTION_CHARS = 500
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+
+    @field_validator("question")
+    @classmethod
+    def not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("Question is empty.")
+        return v.strip()
+
+
+class Stats(BaseModel):
+    model: str
+    llm_calls: int
+    sql_attempts: int
+    failed_queries: int
+    tokens: int
+    seconds: float
+
+
+class AskResponse(BaseModel):
+    status: str  # answered | cannot_answer | refused | gave_up | error
+    answer: str
+    sql: str | None
+    columns: list[str]
+    rows: list[list[Any]]
+    row_count: int       # rows in the full result (itself capped by the safe query tool)
+    truncated: bool      # true if the browser gets fewer rows than the result has
+    stats: Stats
+
+
+@lru_cache(maxsize=1)
+def get_agent() -> Agent:
+    """One agent for the process, created on first use so the app starts without an API key."""
+    return Agent(create_llm())
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="LogiQuery", version=__version__)
+    origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+    app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in origins.split(",") if o.strip()],
+                       allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        try:
+            with connect_ro() as conn:
+                conn.execute("SELECT 1 FROM shipments LIMIT 1")
+            database = "ok"
+        except Exception as e:  # noqa: BLE001 - report, don't crash
+            database = f"unavailable: {type(e).__name__}"
+        return {"version": __version__, "database": database}
+
+    # A plain def: FastAPI runs it in a worker thread, so slow model calls don't block other requests.
+    @app.post("/api/ask", response_model=AskResponse)
+    def ask(req: AskRequest, agent: Agent = Depends(get_agent)) -> AskResponse:
+        a = agent.ask(req.question, question_id="web")  # logged to logs/agent.jsonl
+        result = a.result if a.result is not None and a.result.ok else None
+        rows = [[to_jsonable(v) for v in row] for row in result.rows[:MAX_ROWS_TO_BROWSER]] if result else []
+        row_count = result.row_count if result else 0
+        return AskResponse(
+            status=a.status,
+            answer=a.answer or "No answer was produced.",
+            sql=a.sql,
+            columns=result.columns if result else [],
+            rows=rows,
+            row_count=row_count,
+            truncated=bool(result) and (row_count > len(rows) or result.truncated),
+            stats=Stats(model=getattr(agent.llm, "label", agent.llm.model), llm_calls=a.llm_calls,
+                        sql_attempts=a.sql_attempts, failed_queries=a.failed_queries,
+                        tokens=a.input_tokens + a.output_tokens,
+                        seconds=round((a.elapsed_ms - a.waited_ms) / 1000, 2)),
+        )
+
+    return app
+
+
+app = create_app()

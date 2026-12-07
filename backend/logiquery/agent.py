@@ -62,6 +62,8 @@ Rules:
 - Prefer one query that directly answers the question. Return the columns a person needs
   (names rather than only IDs) and round decimals to 2 places.
 - In the answer, use only numbers that your query returned.
+- The user sees your query's result as a table next to the answer, so write the answer as
+  1-3 plain sentences that state the key finding. No markdown, lists or tables.
 
 {schema}{examples}
 """
@@ -94,7 +96,8 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "status": {"type": "string", "enum": ["answered", "cannot_answer", "refused"]},
-                "answer": {"type": "string", "description": "Short plain-English answer."},
+                "answer": {"type": "string",
+                           "description": "1-3 plain sentences, no markdown or tables (the result table is shown separately)."},
                 "sql": {"type": "string",
                         "description": "The SELECT query whose result supports the answer. Empty if none."},
             },

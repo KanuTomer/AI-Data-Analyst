@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -20,18 +19,15 @@ from . import benchmark
 from .agent import PRESETS, Agent, AgentAnswer, to_jsonable
 from .compare import results_match
 from .db import PROJECT_ROOT
-from .gemini_client import GeminiClient
-from .openai_client import REASONING_EFFORTS, OpenAIClient
+from .openai_client import REASONING_EFFORTS
+from .providers import create_llm
 from .safe_query import run_safe_query
 
 DEV_QUESTIONS = PROJECT_ROOT / "eval" / "dev_questions.yaml"
 
 
 def make_llm(args: argparse.Namespace):
-    provider = args.provider or os.getenv("LLM_PROVIDER") or "openai"
-    if provider == "gemini":
-        return GeminiClient(model=args.model)
-    return OpenAIClient(model=args.model, api=args.openai_api, reasoning_effort=args.reasoning)
+    return create_llm(args.provider, args.model, args.reasoning, args.openai_api)
 
 
 def format_table(columns: list[str], rows: list[tuple], limit: int = 15) -> str:
