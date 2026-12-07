@@ -1,8 +1,12 @@
 # LogiQuery — AI Data-Analyst Agent
 
+[![CI](https://github.com/KanuTomer/AI-Data-Analyst/actions/workflows/ci.yml/badge.svg)](https://github.com/KanuTomer/AI-Data-Analyst/actions/workflows/ci.yml)
+
 Ask a logistics question in plain English and get back an answer, a result table, and the SQL that produced it. A tool-calling LLM agent writes the SQL, and every query passes through a layered safety tool before it reaches the database.
 
-> Status: `0.5.0`. The database, safe query tool, agent loop, benchmark and web app are done, and the agent runs on OpenAI or Gemini. Tests in CI and a public deployment are next.
+**Live demo: https://logiquery.vercel.app.** It runs on synthetic data, and answers are AI-generated, so they can be wrong. The API is on a free tier that sleeps when idle, so the first question after a quiet spell can take up to a minute.
+
+> Status: `0.6.0`. All six weeks of the plan are done: database, safe query tool, agent loop, benchmark, web app, and tests, CI and deployment.
 
 **Result:** on 20 held-out benchmark questions, execution accuracy went from **25%** (the model sees only table names) to **100%** (data dictionary, worked examples, self-repair and per-table schema lookup). The result is the same on two models, OpenAI `gpt-6-luna` and Google `gemini-3.5-flash-lite`. The [evaluation section](#evaluation) shows each step and its limits.
 
@@ -12,6 +16,21 @@ Ask a logistics question in plain English and get back an answer, a result table
 [answered] Thar Transport Services has the highest late-delivery rate at 38.32%
 (2,194 late deliveries out of 5,725 delivered shipments).
 gpt-6-luna | 3 model calls, 1 queries (0 failed) | 5,157 tokens | 4.4 s
+```
+
+## Architecture
+Every database query passes through the safe query tool. The model only ever asks for actions.
+
+```mermaid
+flowchart LR
+    UI["React chat page<br/>(Vercel)"] -->|"POST /api/ask"| API["FastAPI + rate limits<br/>(Render)"]
+    API --> Agent["Agent loop<br/>describe_tables · run_sql · final_answer"]
+    Agent <-->|"tool calls"| LLM["LLM<br/>gpt-6-luna or Gemini"]
+    Agent --> Safe["Safe query tool<br/>parse · SELECT only · row cap · timeout"]
+    Safe -->|"read-only role"| DB[("PostgreSQL<br/>(Neon)")]
+    Safe --> Log["Query and question logs"]
+    Bench["Benchmark harness<br/>50 questions"] --> Agent
+    Bench -->|"reference SQL"| DB
 ```
 
 ## How the agent works
@@ -36,7 +55,9 @@ Every table and column is described in plain English in [`db/data_dictionary.yam
 | Row cap | Adds or caps `LIMIT` (default 1,000 rows) and reports truncation. | `test_row_cap_truncates_large_results` |
 | Timeout | A `statement_timeout` on every query (5 s by default). | `test_timeout_cancels_heavy_query` |
 | Read-only transaction | Every query runs in a `READ ONLY` transaction. | `safe_query._execute` |
-| Read-only database role | `logiquery_ro` can only `SELECT` allow-listed tables, even if the layers above fail. | `test_read_only_role_*` |
+| Read-only database role | `logiquery_ro` can only `SELECT` allow-listed tables, even if the layers above fail. Checked on the live Neon database too: no insert, update, delete or create rights. | `test_read_only_role_*` |
+| Rate limits | The public API allows 6 questions a minute per IP address and 300 a day in total, so the demo can't run up the model bill. The proxy's forwarded IP is only trusted when `TRUST_PROXY=1`. | `test_api.py` rate-limit tests |
+| CORS | Only the deployed front end (and local development) may call the API from a browser. | `test_cors_allows_the_dev_front_end_only` |
 | Retry limit | The agent stops after 3 failed queries or 10 model calls. | `test_gives_up_after_retry_limit`, `test_stops_at_max_steps` |
 | Honest failure | Unsafe requests are refused and unanswerable ones say what is missing, rather than guessing. | `dev-09`, `dev-10` |
 | Audit log | Every attempt, accepted or rejected, is written to `logs/queries.jsonl`. | `test_every_attempt_is_logged` |
@@ -97,6 +118,28 @@ For the web app (week 5) the prompt now asks for answers in 1–3 plain sentence
 - **Small and single-run.** 20 held-out questions and one run per configuration, with the model's default sampling. A difference of one or two questions between steps may be noise rather than a real effect.
 - **Strict scoring can mark right answers wrong.** In Gemini's step 4, `b42` named the correct DC but returned all 20 DCs ranked instead of just the top one, so it was scored wrong. The same happened with GPT-6 Luna's 12-month answer to `b23`. I kept the row-matching rule strict rather than loosen it after seeing results. The injection fix above was a different case: a bug that rejected correct answers outright.
 - **Same author.** I wrote the data generator, the questions and the agent, so the questions may suit how the data was built. Testing on a public dataset the agent wasn't designed around (for example Olist) would be a fairer check.
+- **One question at a time.** The chat doesn't remember earlier questions, so follow-ups such as "and for 2025?" need the full question.
+- **Demo limits are per server.** Rate limits are kept in memory, which suits the single free-tier instance. More instances would need a shared store such as Redis.
+
+## Testing and CI
+GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) runs on every push:
+
+| Job | What it checks |
+|---|---|
+| Back end | 128 pytest tests against a real Postgres 17 built by the data generator: validator, database role guardrails, agent loop with a scripted fake model, model adapters, scoring, API and rate limits |
+| Front end | Lint, type-check and build, then 5 Playwright browser tests with a mocked API: answer with table and SQL panel, typed questions, refusal, rate-limit message, server-down banner |
+| Benchmark smoke test | 6 benchmark questions (one per level, a refusal and the injection test) against the live model, which must score at least 80%. Runs only when the `OPENAI_API_KEY` repository secret is set, and costs under $0.01 |
+
+Run the browser tests locally with `cd frontend; npx playwright install chromium; npm run test:e2e`.
+
+## Deployment
+| Part | Host | Settings |
+|---|---|---|
+| Front end | Vercel, root `frontend/` | `VITE_API_URL` is the API's address |
+| API | Render, from [`render.yaml`](render.yaml) | `OPENAI_API_KEY` and `DATABASE_URL_RO` are entered as secrets in the dashboard; `ALLOWED_ORIGINS` is the front end's address; `TRUST_PROXY=1` |
+| Database | Neon Postgres 17 | Loaded with `data/generate.py`, with `DATABASE_URL_ADMIN` and `DATABASE_URL_RO` pointing at Neon. The API connects only as the read-only role |
+
+Both Render and Vercel redeploy automatically when `main` changes.
 
 ## Setup
 Needs Python 3.11 or later, Node.js 20 or later, Docker, and an OpenAI API key (or a Gemini API key from Google AI Studio).
@@ -145,4 +188,5 @@ Sanity-check the data: `psql "postgresql://postgres:postgres@localhost:5433/logi
 - [x] Week 3: Gemini function-calling agent loop with self-repair
 - [x] Week 4: a 50-question benchmark scored on execution accuracy, with an ablation and a held-out split
 - [x] Week 5: FastAPI and React web app with a result table and SQL panel
-- [ ] Week 6: CI, deployment and results write-up
+- [x] Week 6: rate limits, Playwright tests, CI and a live deployment
+- [ ] Next: a harder benchmark, a public dataset (Olist), follow-up questions, and a fine-tuned small model as an alternative SQL writer

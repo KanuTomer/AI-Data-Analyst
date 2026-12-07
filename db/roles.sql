@@ -10,7 +10,16 @@ BEGIN
 END
 $$;
 
-ALTER ROLE logiquery_ro NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+-- New roles get none of these powers by default. Check rather than ALTER:
+-- managed hosts such as Neon don't let a non-superuser change SUPERUSER.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'logiquery_ro'
+               AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)) THEN
+        RAISE EXCEPTION 'logiquery_ro has elevated attributes; drop and recreate it';
+    END IF;
+END
+$$;
 
 -- Every session starts read-only and is cut off after 5 seconds per statement,
 -- even if application code forgets to set these.

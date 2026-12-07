@@ -127,7 +127,10 @@ def test_per_client_limit_returns_friendly_429(monkeypatch):
 
 def test_invalid_requests_do_not_use_up_the_limit(monkeypatch):
     monkeypatch.setenv("RATE_LIMIT_PER_MINUTE", "1")
-    client = TestClient(create_app())
+    app = create_app()
+    app.dependency_overrides[get_agent] = lambda: Agent(FakeLLM([]), run_query=fake_query([]),
+                                                        column_types=lambda: {})
+    client = TestClient(app)
     assert [client.post("/api/ask", json={"question": ""}).status_code for _ in range(3)] == [422] * 3
 
 
