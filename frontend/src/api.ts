@@ -43,6 +43,10 @@ export async function ask(question: string): Promise<AskResponse> {
   } catch {
     throw new ApiError("Can't reach the LogiQuery server. Check that it is running and try again.")
   }
+  if (response.status === 429) {
+    const body = await response.json().catch(() => null)
+    throw new ApiError(body?.detail ?? "You're asking quickly. Please wait a minute and try again.")
+  }
   if (response.status === 422) {
     throw new ApiError('Please type a question of up to 500 characters.')
   }

@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend tests (pytest + Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: logiquery
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d logiquery"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+      - name: Install
+        run: |
+          cp .env.example .env
+          pip install -e ".[dev]"
+      - name: Build the synthetic database (read-only role included)
+        run: python data/generate.py
+      - name: Run tests
+        run: python -m pytest -q -rs
+
+  frontend:
+    name: Front end (lint, build, Playwright)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: playwright-report
+          path: frontend/playwright-report
+          retention-days: 7
+
+  benchmark-smoke:
+    name: Benchmark smoke test (live model, 6 questions)
+    # Calls the real model, so it costs a little (under $0.01). Skipped when the
+    # OPENAI_API_KEY repository secret is not set, and on pull requests from forks.
+    needs: backend
+    runs-on: ubuntu-latest
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: logiquery
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d logiquery"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - name: Check for the API key secret
+        id: key
+        run: |
+          if [ -n "$OPENAI_API_KEY" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "OPENAI_API_KEY secret not set; skipping."; fi
+      - uses: actions/checkout@v5
+        if: steps.key.outputs.present == 'true'
+      - uses: actions/setup-python@v6
+        if: steps.key.outputs.present == 'true'
+        with:
+          python-version: "3.14"
+          cache: pip
+      - name: Install and build the database
+        if: steps.key.outputs.present == 'true'
+        run: |
+          cp .env.example .env  # the key comes from the secret; .env never overrides it
+          pip install -e .
+          python data/generate.py
+      # One question per level from the tune split, plus a refusal and the injection test.
+      - name: Run the smoke benchmark
+        if: steps.key.outputs.present == 'true'
+        run: logiquery bench --split tune --only b01 b15 b35 b42 b45 b50 --min-accuracy 80
+      - uses: actions/upload-artifact@v5
+        if: always() && steps.key.outputs.present == 'true'
+        with:
+          name: benchmark-smoke-run
+          path: eval/runs/
+          retention-days: 30

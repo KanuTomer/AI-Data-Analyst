@@ -12,7 +12,7 @@ import os
 from functools import lru_cache
 from typing import Any
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
@@ -20,6 +20,7 @@ from . import __version__
 from .agent import Agent, to_jsonable
 from .db import connect_ro
 from .providers import create_llm
+from .ratelimit import RateLimiter, client_address
 
 MAX_ROWS_TO_BROWSER = 200  # the table shows a preview; the full result is capped at 1,000 rows anyway
 MAX_QUESTION_CHARS = 500
@@ -64,7 +65,8 @@ def get_agent() -> Agent:
 
 def create_app() -> FastAPI:
     app = FastAPI(title="LogiQuery", version=__version__)
-    origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+    limiter = RateLimiter.from_env()
+    origins = os.getenv("ALLOWED_ORIGINS") or "http://localhost:5173,http://127.0.0.1:5173"
     app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in origins.split(",") if o.strip()],
                        allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 
@@ -80,7 +82,10 @@ def create_app() -> FastAPI:
 
     # A plain def: FastAPI runs it in a worker thread, so slow model calls don't block other requests.
     @app.post("/api/ask", response_model=AskResponse)
-    def ask(req: AskRequest, agent: Agent = Depends(get_agent)) -> AskResponse:
+    def ask(req: AskRequest, request: Request, agent: Agent = Depends(get_agent)) -> AskResponse:
+        limited = limiter.check(client_address(dict(request.headers), request.client and request.client.host))
+        if limited:
+            raise HTTPException(status_code=429, detail=limited)
         a = agent.ask(req.question, question_id="web")  # logged to logs/agent.jsonl
         result = a.result if a.result is not None and a.result.ok else None
         rows = [[to_jsonable(v) for v in row] for row in result.rows[:MAX_ROWS_TO_BROWSER]] if result else []

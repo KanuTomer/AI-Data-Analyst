@@ -102,7 +102,11 @@ def cmd_bench(args: argparse.Namespace) -> int:
     print(f"Running config {args.config!r} on the {args.split} split with {getattr(llm, 'label', llm.model)}...")
     path = benchmark.run_benchmark(llm, args.config, args.split, args.only)
     print(f"Saved {path.relative_to(benchmark.PROJECT_ROOT)}\n")
-    print(benchmark.format_summary(benchmark.score_run(path)))
+    summary = benchmark.score_run(path)
+    print(benchmark.format_summary(summary))
+    if args.min_accuracy is not None and (summary["accuracy"] or 0) < args.min_accuracy:
+        print(f"FAIL: accuracy {summary['accuracy']}% is below the required {args.min_accuracy}%")
+        return 1
     return 0
 
 
@@ -143,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
     bench = sub.add_parser("bench", help="Run and score the benchmark with one config.")
     bench.add_argument("--split", choices=["tune", "holdout", "all"], default="tune")
     bench.add_argument("--only", nargs="+", metavar="ID", help="Run only these question ids.")
+    bench.add_argument("--min-accuracy", type=float, metavar="PCT",
+                       help="Exit with an error if accuracy is below this percentage (for CI).")
     bench.set_defaults(func=cmd_bench)
 
     score = sub.add_parser("score", help="Re-score a saved benchmark run without calling the model.")
