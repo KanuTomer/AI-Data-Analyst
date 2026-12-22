@@ -12,12 +12,23 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections.abc import Callable
 from typing import Any
 
 import openai
 
 from . import db  # noqa: F401  (loads .env)
-from .llm import LLMError, ModelTurn, ToolCall, ToolResult, ToolSpec, Usage
+from .llm import (
+    MAX_OUTPUT_TOKENS,
+    LLMError,
+    LLMTimeout,
+    ModelTurn,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+    Usage,
+)
 
 DEFAULT_MODEL = "gpt-6-luna"  # cheapest GPT-6 tier; override with OPENAI_MODEL or --model
 DEFAULT_API = "responses"
@@ -29,11 +40,10 @@ REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 
 class OpenAIClient:
     def __init__(self, model: str | None = None, api_key: str | None = None,
-                 temperature: float | None = None, api: str | None = None,
-                 reasoning_effort: str | None = None):
+                 api: str | None = None, reasoning_effort: str | None = None):
         api_key = api_key or os.getenv("OPENAI_API_KEY")
         if not api_key:
-            raise LLMError("OPENAI_API_KEY is not set in .env.")
+            raise LLMError("OPENAI_API_KEY is not set.")
         self.model = model or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
         self.api = api or os.getenv("OPENAI_API_MODE") or DEFAULT_API
         self.reasoning_effort = reasoning_effort or os.getenv("OPENAI_REASONING_EFFORT") or DEFAULT_REASONING
@@ -43,21 +53,43 @@ class OpenAIClient:
             raise LLMError(f"Reasoning effort must be one of {REASONING_EFFORTS}, got {self.reasoning_effort!r}.")
         if self.api == "chat" and self.reasoning_effort != "none":
             raise LLMError("Chat Completions only supports tools with reasoning effort 'none'; use the responses API.")
-        self.temperature = temperature
         self.label = f"{self.model} ({self.api}, reasoning {self.reasoning_effort})"
         # The SDK retries 429s and 5xx with backoff, honouring Retry-After.
         self._client = openai.OpenAI(api_key=api_key, max_retries=5, timeout=90.0)
 
-    def start(self, system_prompt: str, tools: list[ToolSpec]):
+    def start(self, system_prompt: str, tools: list[ToolSpec], deadline: float | None = None):
+        # With a deadline, _call() does its own short retry instead of the SDK's long ones.
+        client = self._client if deadline is None else self._client.with_options(max_retries=0)
         if self.api == "chat":
             specs = [{"type": "function",
                       "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
                      for t in tools]
-            return OpenAIConversation(self._client, self.model, system_prompt, specs, self.temperature)
+            return OpenAIConversation(client, self.model, system_prompt, specs, deadline)
         specs = [{"type": "function", "name": t.name, "description": t.description,
                   "parameters": t.parameters, "strict": False} for t in tools]
-        return OpenAIResponsesConversation(self._client, self.model, system_prompt, specs,
-                                           self.reasoning_effort, self.temperature)
+        return OpenAIResponsesConversation(client, self.model, system_prompt, specs,
+                                           self.reasoning_effort, deadline)
+
+
+def _call(create: Callable[..., Any], kwargs: dict[str, Any], deadline: float | None) -> Any:
+    """Call the API. With a deadline, never wait past it and retry a passing failure once."""
+    for last_try in (deadline is None, True):
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 1:
+                raise LLMTimeout("Out of time before calling OpenAI.")
+            kwargs = {**kwargs, "timeout": remaining}
+        try:
+            return create(**kwargs)
+        except openai.APITimeoutError as e:
+            raise (LLMError if deadline is None else LLMTimeout)(f"OpenAI timed out: {e}") from e
+        except (openai.RateLimitError, openai.InternalServerError, openai.APIConnectionError) as e:
+            if last_try:
+                raise LLMError(f"OpenAI API error: {e}") from e
+            time.sleep(1.0)
+        except openai.APIError as e:
+            raise LLMError(f"OpenAI API error: {e}") from e
+    raise AssertionError("unreachable")
 
 
 def _parse_args(raw: str | None) -> dict[str, Any]:
@@ -72,9 +104,9 @@ class OpenAIResponsesConversation:
     """Responses API, stateless: the whole conversation is sent each turn."""
 
     def __init__(self, client: openai.OpenAI, model: str, system_prompt: str, tools: list[dict],
-                 reasoning_effort: str, temperature: float | None):
+                 reasoning_effort: str, deadline: float | None):
         self._client, self._model, self._tools = client, model, tools
-        self._instructions, self._effort, self._temperature = system_prompt, reasoning_effort, temperature
+        self._instructions, self._effort, self._deadline = system_prompt, reasoning_effort, deadline
         self._input: list[Any] = []
 
     def send_user(self, text: str) -> ModelTurn:
@@ -95,13 +127,9 @@ class OpenAIResponsesConversation:
             "reasoning": {"effort": self._effort},
             # Nothing is stored at OpenAI; reasoning comes back encrypted so it can be replayed.
             "store": False, "include": ["reasoning.encrypted_content"],
+            "max_output_tokens": MAX_OUTPUT_TOKENS,
         }
-        if self._temperature is not None:
-            kwargs["temperature"] = self._temperature
-        try:
-            response = self._client.responses.create(**kwargs)
-        except openai.APIError as e:
-            raise LLMError(f"OpenAI API error: {e}") from e
+        response = _call(self._client.responses.create, kwargs, self._deadline)
         if not response.output:
             raise LLMError("OpenAI returned no output.")
 
@@ -118,8 +146,8 @@ class OpenAIConversation:
     """Chat Completions (tools only with reasoning 'none' on GPT-6 Luna)."""
 
     def __init__(self, client: openai.OpenAI, model: str, system_prompt: str,
-                 tools: list[dict], temperature: float | None):
-        self._client, self._model, self._tools, self._temperature = client, model, tools, temperature
+                 tools: list[dict], deadline: float | None):
+        self._client, self._model, self._tools, self._deadline = client, model, tools, deadline
         self._messages: list[dict] = [{"role": "system", "content": system_prompt}]
 
     def send_user(self, text: str) -> ModelTurn:
@@ -137,13 +165,8 @@ class OpenAIConversation:
                   # "required" makes the model call a tool every turn, so it finishes via final_answer.
                   "tool_choice": "required",
                   # gpt-6-luna allows tools on Chat Completions only without reasoning.
-                  "reasoning_effort": "none"}
-        if self._temperature is not None:
-            kwargs["temperature"] = self._temperature
-        try:
-            response = self._client.chat.completions.create(**kwargs)
-        except openai.APIError as e:
-            raise LLMError(f"OpenAI API error: {e}") from e
+                  "reasoning_effort": "none", "max_completion_tokens": MAX_OUTPUT_TOKENS}
+        response = _call(self._client.chat.completions.create, kwargs, self._deadline)
 
         if not response.choices:
             raise LLMError("OpenAI returned no choices.")

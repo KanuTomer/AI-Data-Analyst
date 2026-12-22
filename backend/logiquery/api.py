@@ -3,27 +3,34 @@
     uvicorn logiquery.api:app --reload --port 8000
 
 POST /api/ask     {"question": "..."} -> answer, status, SQL, result table, stats
-GET  /api/health  database and model status
+GET  /api/health  version and database status
 """
 
 from __future__ import annotations
 
+import logging
 import os
+import uuid
 from functools import lru_cache
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
-from .agent import Agent, to_jsonable
+from .agent import Agent, AgentConfig, to_jsonable
 from .db import connect_ro
+from .llm import LLMError
 from .providers import create_llm
 from .ratelimit import RateLimiter, client_address
 
 MAX_ROWS_TO_BROWSER = 200  # the table shows a preview; the full result is capped at 1,000 rows anyway
 MAX_QUESTION_CHARS = 500
+WEB_AGENT_CONFIG = AgentConfig(deadline_s=60)  # a visitor is waiting; real answers take under 15 s
+
+log = logging.getLogger(__name__)
 
 
 class AskRequest(BaseModel):
@@ -60,7 +67,7 @@ class AskResponse(BaseModel):
 @lru_cache(maxsize=1)
 def get_agent() -> Agent:
     """One agent for the process, created on first use so the app starts without an API key."""
-    return Agent(create_llm())
+    return Agent(create_llm(), WEB_AGENT_CONFIG)
 
 
 def create_app() -> FastAPI:
@@ -69,6 +76,11 @@ def create_app() -> FastAPI:
     origins = os.getenv("ALLOWED_ORIGINS") or "http://localhost:5173,http://127.0.0.1:5173"
     app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in origins.split(",") if o.strip()],
                        allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+
+    @app.exception_handler(LLMError)
+    def not_configured(request: Request, e: LLMError) -> JSONResponse:
+        log.error("Model client could not be created: %s", e)
+        return JSONResponse({"detail": "The AI service isn't set up on this server."}, status_code=503)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -86,7 +98,14 @@ def create_app() -> FastAPI:
         limited = limiter.check(client_address(dict(request.headers), request.client and request.client.host))
         if limited:
             raise HTTPException(status_code=429, detail=limited)
-        a = agent.ask(req.question, question_id="web")  # logged to logs/agent.jsonl
+        question_id = f"web-{uuid.uuid4().hex[:12]}"  # links the question to its queries in the logs
+        try:
+            a = agent.ask(req.question, question_id=question_id)
+        except Exception:
+            # Raised as an HTTPException so the reply keeps its CORS headers. Without them the
+            # browser hides the error and the page can only say the server is unreachable.
+            log.exception("Question %s crashed", question_id)
+            raise HTTPException(status_code=500, detail="Something went wrong on the server.") from None
         result = a.result if a.result is not None and a.result.ok else None
         rows = [[to_jsonable(v) for v in row] for row in result.rows[:MAX_ROWS_TO_BROWSER]] if result else []
         row_count = result.row_count if result else 0

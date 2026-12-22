@@ -11,7 +11,16 @@ from google import genai
 from google.genai import errors, types
 
 from . import db  # noqa: F401  (loads .env)
-from .llm import LLMError, ModelTurn, ToolCall, ToolResult, ToolSpec, Usage
+from .llm import (
+    MAX_OUTPUT_TOKENS,
+    LLMError,
+    LLMTimeout,
+    ModelTurn,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+    Usage,
+)
 
 # Fast and cheap, for development runs. Override with GEMINI_MODEL or --model.
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -45,20 +54,19 @@ def _is_daily_quota(e: errors.APIError) -> bool:
 
 
 class GeminiClient:
-    def __init__(self, model: str | None = None, api_key: str | None = None,
-                 temperature: float | None = None):
+    def __init__(self, model: str | None = None, api_key: str | None = None):
         api_key = api_key or os.getenv("GEMINI_API_KEY")
         if not api_key:
-            raise LLMError("GEMINI_API_KEY is not set in .env.")
+            raise LLMError("GEMINI_API_KEY is not set.")
         self.model = model or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
-        self.temperature = temperature
         self._client = genai.Client(api_key=api_key, http_options=types.HttpOptions(
             retry_options=_RETRY, timeout=_TIMEOUT_MS))
 
-    def start(self, system_prompt: str, tools: list[ToolSpec]) -> GeminiConversation:
+    def start(self, system_prompt: str, tools: list[ToolSpec],
+              deadline: float | None = None) -> GeminiConversation:
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
-            temperature=self.temperature,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
             tools=[types.Tool(function_declarations=[
                 types.FunctionDeclaration(name=t.name, description=t.description,
                                           parameters_json_schema=t.parameters)
@@ -69,12 +77,13 @@ class GeminiClient:
                 function_calling_config=types.FunctionCallingConfig(mode=types.FunctionCallingConfigMode.ANY)),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
-        return GeminiConversation(self._client, self.model, config)
+        return GeminiConversation(self._client, self.model, config, deadline)
 
 
 class GeminiConversation:
-    def __init__(self, client: genai.Client, model: str, config: types.GenerateContentConfig):
-        self._client, self._model, self._config = client, model, config
+    def __init__(self, client: genai.Client, model: str, config: types.GenerateContentConfig,
+                 deadline: float | None = None):
+        self._client, self._model, self._config, self._deadline = client, model, config, deadline
         self._contents: list[types.Content] = []
 
     def send_user(self, text: str) -> ModelTurn:
@@ -90,14 +99,24 @@ class GeminiConversation:
     def _call_api(self) -> tuple[types.GenerateContentResponse, float]:
         waited = 0.0
         for attempt in range(_MAX_RATE_LIMIT_WAITS + 1):
+            config = self._config
+            if self._deadline is not None:
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 1:
+                    raise LLMTimeout("Out of time before calling Gemini.")
+                config = config.model_copy(update={"http_options": types.HttpOptions(
+                    timeout=int(min(remaining * 1000, _TIMEOUT_MS)),
+                    retry_options=types.HttpRetryOptions(attempts=1))})
             try:
                 response = self._client.models.generate_content(
-                    model=self._model, contents=self._contents, config=self._config)
+                    model=self._model, contents=self._contents, config=config)
                 return response, waited
             except errors.APIError as e:
                 if e.code != 429 or attempt == _MAX_RATE_LIMIT_WAITS or _is_daily_quota(e):
                     raise LLMError(f"Gemini API error {e.code}: {e.message}") from e
                 wait = min((_retry_delay_seconds(e) or 15.0) + 1.0, _MAX_WAIT_S)
+                if self._deadline is not None and time.monotonic() + wait > self._deadline:
+                    raise LLMTimeout(f"Gemini asked to wait {wait:.0f} s, past the deadline: {e.message}") from e
                 print(f"  (rate limited by Gemini, waiting {wait:.0f} s)", file=sys.stderr, flush=True)
                 time.sleep(wait)
                 waited += wait

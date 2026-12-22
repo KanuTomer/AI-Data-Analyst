@@ -1,5 +1,7 @@
 """The web API, with a scripted fake model and fake query results: no API key, no database."""
 
+import json
+import uuid
 from datetime import timedelta
 from decimal import Decimal
 
@@ -8,7 +10,7 @@ from fake_llm import FakeLLM, call
 from fastapi.testclient import TestClient
 
 from logiquery.agent import Agent
-from logiquery.api import MAX_QUESTION_CHARS, MAX_ROWS_TO_BROWSER, create_app, get_agent
+from logiquery.api import MAX_QUESTION_CHARS, MAX_ROWS_TO_BROWSER, WEB_AGENT_CONFIG, create_app, get_agent
 from logiquery.llm import LLMError
 from logiquery.ratelimit import RateLimiter, client_address
 from logiquery.safe_query import QueryResult
@@ -82,12 +84,12 @@ def test_bad_questions_are_rejected(client_with, payload):
 def test_model_failure_is_a_friendly_error_status(app):
     class Broken(FakeLLM):
         def send_user(self, message):
-            raise LLMError("quota exceeded")
+            raise LLMError("429 rate limit in organization org-123")
 
     app.dependency_overrides[get_agent] = lambda: Agent(Broken([]), run_query=fake_query([]),
                                                         column_types=lambda: {})
     body = TestClient(app).post("/api/ask", json={"question": "x"}).json()
-    assert body["status"] == "error" and "quota exceeded" in body["answer"]
+    assert body["status"] == "error" and "org-123" not in str(body) and "try again" in body["answer"]
 
 
 def test_health_reports_version_and_database(app):
@@ -154,7 +156,62 @@ def test_daily_budget_applies_across_all_clients():
 
 
 def test_forwarded_address_only_trusted_behind_proxy(monkeypatch):
-    headers = {"x-forwarded-for": "6.6.6.6, 203.0.113.7"}  # first entry is client-controlled
+    # The first entry is client-controlled; the last can be a proxy shared by every visitor.
+    headers = {"x-forwarded-for": "6.6.6.6, 203.0.113.7, 10.1.1.1", "cf-connecting-ip": "203.0.113.7"}
     assert client_address(headers, "10.0.0.1") == "10.0.0.1"
     monkeypatch.setenv("TRUST_PROXY", "1")
     assert client_address(headers, "10.0.0.1") == "203.0.113.7"
+    assert client_address({"x-forwarded-for": "6.6.6.6, 203.0.113.7"}, "10.0.0.1") == "203.0.113.7"
+
+
+def test_idle_clients_are_forgotten():
+    now = [0.0]
+    limiter = RateLimiter(per_minute=2, per_day=10_000, clock=lambda: now[0])
+    for i in range(500):
+        limiter.check(f"ip{i}")
+    now[0] = 61
+    limiter.check("new")
+    assert len(limiter._by_client) == 1
+
+
+# ---------------------------------------------------------------- failures and logging
+
+def test_unexpected_crash_is_a_plain_500_the_browser_can_read(app):
+    class Crashing:
+        def ask(self, *a, **k):
+            raise RuntimeError("secret detail")
+
+    app.dependency_overrides[get_agent] = lambda: Crashing()
+    r = TestClient(app, raise_server_exceptions=False).post(
+        "/api/ask", json={"question": "x"}, headers={"Origin": "http://localhost:5173"})
+    assert r.status_code == 500 and "secret" not in r.text
+    assert r.headers["access-control-allow-origin"] == "http://localhost:5173"  # else it looks like a dead server
+
+
+def test_missing_api_key_is_a_plain_503(app):
+    def no_key():
+        raise LLMError("OPENAI_API_KEY is not set")
+
+    app.dependency_overrides[get_agent] = no_key
+    r = TestClient(app, raise_server_exceptions=False).post("/api/ask", json={"question": "x"})
+    assert r.status_code == 503 and "OPENAI" not in r.text
+
+
+def test_unusual_database_types_do_not_break_the_response(client_with):
+    rows = [(b"\xff\x00", uuid.UUID(int=1), [Decimal("1.5")])]
+    client = client_with([call("run_sql", sql=SQL), call("final_answer", status="answered", answer="ok", sql=SQL)],
+                         rows=rows)
+    r = client.post("/api/ask", json={"question": "x"})
+    assert r.status_code == 200 and r.json()["rows"][0][2] == [1.5]
+
+
+def test_each_web_question_gets_its_own_id_in_the_logs(client_with, tmp_path):
+    client = client_with([call("final_answer", status="refused", answer="no")] * 2)
+    for _ in range(2):
+        client.post("/api/ask", json={"question": "x"})
+    ids = [json.loads(line)["question_id"] for line in (tmp_path / "agent.jsonl").read_text().splitlines()]
+    assert len(set(ids)) == 2 and all(i.startswith("web-") for i in ids)
+
+
+def test_web_agent_has_a_deadline():
+    assert WEB_AGENT_CONFIG.deadline_s and WEB_AGENT_CONFIG.deadline_s <= 90
