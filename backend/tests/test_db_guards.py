@@ -8,6 +8,7 @@ import json
 import psycopg
 import pytest
 
+from logiquery import safe_query
 from logiquery.db import connect_ro
 from logiquery.safe_query import run_safe_query
 
@@ -75,7 +76,7 @@ def test_timeout_cancels_heavy_query():
 def test_database_error_is_returned_for_self_repair():
     result = run_safe_query("SELECT delivery_days FROM shipments")
     assert not result.ok and result.error_kind == "db_error"
-    assert "delivery_days" in result.error
+    assert "delivery_days" in result.error and "lq_result" not in result.error
 
 
 def test_rejected_query_never_reaches_database(temp_log):
@@ -90,3 +91,22 @@ def test_every_attempt_is_logged(temp_log):
     run_safe_query("SELECT nope FROM routes")
     lines = temp_log.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["ok"] for line in lines] == [True, False]
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT string_agg(a.note, b.name) FROM shipment_notes a CROSS JOIN transporters b",  # one huge cell
+    "SELECT 'x'::char(2000000) AS pad FROM routes",                                        # many large cells
+])
+def test_oversized_results_are_refused_before_they_are_downloaded(sql):
+    result = run_safe_query(sql)
+    assert not result.ok and result.error_kind == "too_large" and result.rows == []
+
+
+def test_connection_error_text_does_not_expose_the_host(monkeypatch):
+    def refuse():
+        raise psycopg.OperationalError("connection to ep-secret.neon.tech failed for user logiquery_ro")
+
+    monkeypatch.setattr(safe_query, "connect_ro", refuse)
+    result = run_safe_query("SELECT 1 FROM routes")
+    assert result.error_kind == "connection"
+    assert "neon" not in result.error and "logiquery_ro" not in result.error

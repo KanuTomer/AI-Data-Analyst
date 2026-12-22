@@ -2,9 +2,12 @@
 
 from types import SimpleNamespace
 
+import httpx
+import openai
 import pytest
 
-from logiquery.llm import LLMError, ToolCall, ToolResult
+from logiquery import openai_client
+from logiquery.llm import MAX_OUTPUT_TOKENS, LLMError, LLMTimeout, ToolCall, ToolResult
 from logiquery.openai_client import OpenAIClient, OpenAIConversation, OpenAIResponsesConversation
 
 CHAT_TOOLS = [{"type": "function", "function": {"name": "run_sql", "description": "", "parameters": {}}}]
@@ -19,7 +22,10 @@ class StubClient:
 
     def _create(self, **kwargs):
         self.requests.append({**kwargs, "input": list(kwargs.get("input", []))})  # snapshot per call
-        return self.replies.pop(0)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 # ---------------------------------------------------------------- Responses API (default)
@@ -126,3 +132,48 @@ def test_chat_no_choices_raises():
     stub = StubClient([SimpleNamespace(choices=[], usage=None)])
     with pytest.raises(LLMError):
         OpenAIConversation(stub, "m", "s", CHAT_TOOLS, None).send_user("q")
+
+
+# ---------------------------------------------------------------- limits on cost and time
+
+REQUEST = httpx.Request("POST", "https://api.openai.com")
+RATE_LIMITED = openai.RateLimitError("slow down", response=httpx.Response(429, request=REQUEST), body=None)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(openai_client.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(openai_client.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    return now
+
+
+def with_deadline(stub, deadline):
+    return OpenAIResponsesConversation(stub, "m", "s", RESPONSES_TOOLS, "low", deadline)
+
+
+def test_output_tokens_are_capped_on_both_apis():
+    stub = StubClient([response(fn_call("c", "run_sql", "{}")), completion(content="x")])
+    responses_convo(stub).send_user("q")
+    OpenAIConversation(stub, "m", "s", CHAT_TOOLS, None).send_user("q")
+    assert stub.requests[0]["max_output_tokens"] == stub.requests[1]["max_completion_tokens"] == MAX_OUTPUT_TOKENS
+
+
+def test_each_call_gets_only_the_time_that_is_left(clock):
+    stub = StubClient([response(fn_call("c", "run_sql", "{}"))])
+    with_deadline(stub, 140.0).send_user("q")
+    assert stub.requests[0]["timeout"] == 40.0
+
+
+def test_passing_failure_is_retried_once_then_reported(clock):
+    stub = StubClient([RATE_LIMITED, response(fn_call("c", "run_sql", "{}"))])
+    assert with_deadline(stub, 160.0).send_user("q").tool_calls
+    with pytest.raises(LLMError):
+        with_deadline(StubClient([RATE_LIMITED, RATE_LIMITED]), 160.0).send_user("q")
+
+
+def test_timeout_is_reported_as_out_of_time(clock):
+    with pytest.raises(LLMTimeout):
+        with_deadline(StubClient([openai.APITimeoutError(request=REQUEST)]), 160.0).send_user("q")
+    with pytest.raises(LLMTimeout):  # nothing left: do not even call
+        with_deadline(StubClient([]), 100.5).send_user("q")

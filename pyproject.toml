@@ -4,19 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "logiquery"
-version = "0.6.0"
+version = "0.6.1"
 description = "AI data-analyst agent that answers logistics questions with validated, read-only SQL"
 requires-python = ">=3.11"
+# Pinned to the versions CI tests, because hosts install fresh on every deploy.
+# sqlglot is pinned exactly: the SQL safety checks depend on its class and function names.
 dependencies = [
-    "psycopg[binary]>=3.2",
-    "sqlglot>=25",
-    "faker>=30",
-    "python-dotenv>=1.0",
-    "pyyaml>=6.0",
-    "google-genai>=1.30",
-    "openai>=1.60",
-    "fastapi>=0.115",
-    "uvicorn>=0.30",
+    "psycopg[binary]>=3.3.9,<4",
+    "sqlglot==30.38.0",
+    "faker==40.69.0",  # the generated data depends on it
+    "python-dotenv>=1.2,<2",
+    "pyyaml>=6.0,<7",
+    "google-genai>=3.7,<4",
+    "openai>=3.65,<4",
+    "fastapi>=0.165,<0.166",
+    "uvicorn>=0.55,<0.56",
 ]
 
 [project.optional-dependencies]

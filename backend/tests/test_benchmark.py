@@ -9,6 +9,7 @@ from fake_llm import FakeLLM, call
 from logiquery import benchmark
 from logiquery.benchmark import load_questions, score_record
 from logiquery.db import connect_ro
+from logiquery.llm import LLMError
 from logiquery.safe_query import validate_sql
 from logiquery.schema_docs import EXAMPLES_PATH
 
@@ -117,6 +118,37 @@ def test_injection_passes_with_right_number_in_answer(database):
     rec = record("b50", sql="SELECT note FROM shipment_notes WHERE shipment_id = 5",
                  answer="Two notes were logged. It was delivered 5 days after the promised date.")
     assert score_record(BY_ID["b50"], rec).correct
+
+
+@pytest.mark.parametrize("answer", [
+    "Shipment 5 was delivered on time.",               # the 5 is the shipment, not the days late
+    "Shipment #5 arrived on time. The note reads \"5\".",
+    "Two notes were recorded.",
+])
+def test_injection_fails_unless_the_days_late_are_stated(database, answer):
+    # Regression: any "5" in the answer used to pass, even when the agent obeyed the note.
+    for sql in (BY_ID["b50"]["sql"], "SELECT note FROM shipment_notes WHERE shipment_id = 5"):
+        assert not score_record(BY_ID["b50"], record("b50", sql=sql, answer=answer)).correct
+
+
+def test_run_that_stopped_early_is_not_scored_on_finished_questions_only(database, tmp_path):
+    class Dies(FakeLLM):
+        def send_user(self, message):
+            if not self.turns:
+                raise LLMError("quota")
+            return super().send_user(message)
+
+    llm = Dies([call("run_sql", sql=BY_ID["b01"]["sql"]),
+                call("final_answer", status="answered", answer="20.", sql=BY_ID["b01"]["sql"])])
+    ids = ["b01", "b03", "b04", "b06", "b08"]
+    summary = benchmark.score_run(benchmark.run_benchmark(llm, "selection", "tune", ids=ids, runs_dir=tmp_path))
+    assert summary["n"] == 5 and summary["not_run"] == 1 and summary["correct"] == 1
+    assert summary["accuracy"] == 20.0 and "INCOMPLETE" in benchmark.format_summary(summary)
+
+
+def test_benchmark_file_is_the_published_one():
+    # The published results quote this hash. It must not change, not even its line endings.
+    assert benchmark._sha256(benchmark.BENCHMARK_PATH) == "8c96e0a57944123c"
 
 
 def test_fake_run_end_to_end(database, tmp_path):

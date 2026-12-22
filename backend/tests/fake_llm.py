@@ -24,8 +24,8 @@ class FakeLLM:
         self.system_prompt = ""
         self.tools: list[ToolSpec] = []
 
-    def start(self, system_prompt: str, tools: list[ToolSpec]) -> FakeLLM:
-        self.system_prompt, self.tools = system_prompt, tools
+    def start(self, system_prompt: str, tools: list[ToolSpec], deadline: float | None = None) -> FakeLLM:
+        self.system_prompt, self.tools, self.deadline = system_prompt, tools, deadline
         return self
 
     def send_user(self, message: str) -> ModelTurn:
