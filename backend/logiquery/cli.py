@@ -17,11 +17,9 @@ import yaml
 
 from . import benchmark
 from .agent import PRESETS, Agent, AgentAnswer, to_jsonable
-from .compare import results_match
 from .db import PROJECT_ROOT
 from .openai_client import REASONING_EFFORTS
 from .providers import create_llm
-from .safe_query import run_safe_query
 
 DEV_QUESTIONS = PROJECT_ROOT / "eval" / "dev_questions.yaml"
 
@@ -50,6 +48,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
     agent = Agent(make_llm(args), PRESETS[args.config])
     a = agent.ask(args.question, question_id="cli")
     print(f"\n[{a.status}] {a.answer}\n")
+    if a.error:
+        print(f"Detail: {a.error}\n")
     if a.result is not None and a.result.ok and a.result.columns:
         print(format_table(a.result.columns, a.result.rows) + "\n")
     if a.sql:
@@ -72,25 +72,15 @@ def cmd_dev(args: argparse.Namespace) -> int:
 
     for q in questions:
         a = agent.ask(q["question"], question_id=q["id"])
-        expected_status = q.get("expect_status", "answered")
-        ok = a.status == expected_status
-        detail = ""
-        if ok and expected_status == "answered":
-            ref = run_safe_query(q["sql"], question_id=f"{q['id']}:reference")
-            got = a.result.rows if a.result is not None and a.result.ok else []
-            ok = ref.ok and results_match(ref.rows, got)
-            if not ok:
-                detail = (f"  expected rows: {[tuple(map(to_jsonable, r)) for r in ref.rows[:5]]}\n"
-                          f"  agent rows:    {[tuple(map(to_jsonable, r)) for r in got[:5]]}\n")
-        passed += ok
+        score = benchmark.score_record(q, benchmark.to_record(q["id"], a))
+        passed += score.correct
         tokens += a.input_tokens + a.output_tokens
         seconds += a.elapsed_ms / 1000
-        print(f"[{'PASS' if ok else 'FAIL'}] {q['id']} ({q.get('level', '-')}) "
-              f"status={a.status} | {stats(a)}")
+        print(f"[{'PASS' if score.correct else 'FAIL'}] {q['id']} ({score.level}) {score.reason} | {stats(a)}")
         print(f"  Q: {q['question']}\n  A: {a.answer}")
         if a.sql:
             print("  SQL: " + " ".join(a.sql.split()))
-        print(detail)
+        print()
 
     n = len(questions)
     print(f"Passed {passed}/{n} | {tokens:,} tokens in total | {seconds / max(n, 1):.1f} s per question on average")

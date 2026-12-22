@@ -1,6 +1,6 @@
 """The execution-accuracy comparison."""
 
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from logiquery.compare import results_match
@@ -54,3 +54,36 @@ def test_rows_that_tie_after_rounding_still_line_up():
 
 def test_intervals_compare_as_seconds():
     assert results_match([(timedelta(days=2),)], [(172800,)])
+
+
+def test_counts_must_be_exact():
+    # Regression: a 0.1% relative tolerance let a count be off by 20.
+    assert not results_match([(26130,)], [(26110,)])
+    assert not results_match([(133,)], [(134,)])
+    assert results_match([(26130,)], [(26130.0,)])
+
+
+def test_totals_may_be_rounded_but_not_wrong():
+    assert results_match([(195666181.77,)], [(195666181.8,)])
+    assert results_match([(195666181.77,)], [(195666182,)])
+    assert not results_match([(195666181.77,)], [(195476181.77,)])
+
+
+def test_two_decimals_mean_two_decimals():
+    assert results_match([(38.3246,)], [(38.32,)])
+    assert not results_match([(38.3246,)], [(38.36,)])
+    assert not results_match([(0.04,)], [(0.01,)])
+    assert not results_match([(0,)], [(0.04,)])
+
+
+def test_value_that_rounds_to_a_whole_number():
+    assert results_match([(38.0014,)], [(Decimal("38.00"),)])
+
+
+def test_a_date_equals_the_same_day_at_midnight():
+    assert results_match([(date(2026, 1, 1), 5)], [(datetime(2026, 1, 1), 5)])
+    assert not results_match([(date(2026, 1, 1), 5)], [(datetime(2026, 1, 1, 9), 5)])
+
+
+def test_number_only_rows_that_tie_after_rounding_still_line_up():
+    assert results_match([(1.04, 5), (1.0, 9)], [(1.0, 5), (1.0, 9)])
