@@ -127,10 +127,11 @@ export default function App() {
       <header className={started ? 'sign compact' : 'sign'}>
         <div className="sign-top">
           <h1>LogiQuery</h1>
+          {/* New tabs: GitHub refuses to load inside the pages this one is embedded in. */}
           <nav aria-label="About this project">
-            <a href={REPO}>Source code</a>
-            <a href={`${REPO}#evaluation`}>Test results</a>
-            <a href={`${REPO}#security-defence-in-depth`}>Safety design</a>
+            <a href={REPO} target="_blank" rel="noopener">Source code</a>
+            <a href={`${REPO}#evaluation`} target="_blank" rel="noopener">Test results</a>
+            <a href={`${REPO}#security-defence-in-depth`} target="_blank" rel="noopener">Safety design</a>
           </nav>
         </div>
         {!started && (
