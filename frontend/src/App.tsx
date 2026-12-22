@@ -24,7 +24,6 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [serverProblem, setServerProblem] = useState<string | null>(null)
   const nextId = useRef(1)
-  const bottom = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     health().then((h) => {
@@ -34,7 +33,8 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    // Not scrollIntoView: inside an iframe, that also scrolls the page around it.
+    if (turns.length) window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' })
   }, [turns])
 
   async function submit(question: string) {
@@ -133,7 +133,6 @@ export default function App() {
             )}
           </div>
         ))}
-        <div ref={bottom} />
       </main>
 
       <form className="composer" onSubmit={onSubmit}>
