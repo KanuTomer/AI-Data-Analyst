@@ -131,7 +131,7 @@ GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) runs on every push:
 | Job | What it checks |
 |---|---|
 | Back end | pytest suite against a real Postgres 17 built by the data generator: validator, database role guardrails, agent loop with a scripted fake model, model adapters, scoring, API and rate limits |
-| Front end | Lint, type-check and build, then 5 Playwright browser tests with a mocked API: answer with table and SQL panel, typed questions, refusal, rate-limit message, server-down banner |
+| Front end | Lint, type-check and build, then Playwright browser tests with a mocked API, covering each state of the page |
 | Benchmark smoke test | 6 benchmark questions (one per level, a refusal and the injection test) against the live model, which must score at least 80%. Runs only when the `OPENAI_API_KEY` repository secret is set, and costs under $0.01 |
 
 Run the browser tests locally with `cd frontend; npx playwright install chromium; npm run test:e2e`.
