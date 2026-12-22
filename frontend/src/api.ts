@@ -3,6 +3,9 @@
 
 const API_URL = import.meta.env.VITE_API_URL ?? ''
 
+// The free server can take a minute to wake, and a question may run for a minute.
+const ASK_TIMEOUT_MS = 130_000
+
 export type Status = 'answered' | 'cannot_answer' | 'refused' | 'gave_up' | 'error'
 
 export type Cell = string | number | boolean | null
@@ -25,42 +28,40 @@ export interface AskResponse {
   }
 }
 
-export interface Health {
-  version: string
-  database: string
-}
+export type ServerState = 'ok' | 'no-database' | 'unreachable'
 
 export class ApiError extends Error {}
 
-export async function ask(question: string): Promise<AskResponse> {
+/** Rejects with ApiError, or with an AbortError if `cancel` was used. */
+export async function ask(question: string, cancel: AbortSignal): Promise<AskResponse> {
   let response: Response
   try {
     response = await fetch(`${API_URL}/api/ask`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question }),
+      signal: AbortSignal.any([cancel, AbortSignal.timeout(ASK_TIMEOUT_MS)]),
     })
-  } catch {
-    throw new ApiError("Can't reach the LogiQuery server. Check that it is running and try again.")
+  } catch (e) {
+    if (cancel.aborted) throw e
+    if (e instanceof DOMException && e.name === 'TimeoutError') {
+      throw new ApiError('The server took more than two minutes, so the page stopped waiting. Try again.')
+    }
+    throw new ApiError("Can't reach the LogiQuery server. Check your connection, then try again.")
   }
-  if (response.status === 429) {
-    const body = await response.json().catch(() => null)
-    throw new ApiError(body?.detail ?? "You're asking quickly. Please wait a minute and try again.")
-  }
-  if (response.status === 422) {
-    throw new ApiError('Please type a question of up to 500 characters.')
-  }
-  if (!response.ok) {
-    throw new ApiError(`The server had a problem (error ${response.status}). Please try again.`)
-  }
-  return response.json()
+  if (response.ok) return response.json()
+  if (response.status === 422) throw new ApiError('Type a question of up to 500 characters.')
+  // The server explains rate limits and outages in "detail".
+  const detail = (await response.json().catch(() => null))?.detail
+  throw new ApiError(typeof detail === 'string' ? detail : 'The server had a problem. Try again in a minute.')
 }
 
-export async function health(): Promise<Health | null> {
+export async function checkServer(): Promise<ServerState> {
   try {
     const response = await fetch(`${API_URL}/api/health`)
-    return response.ok ? await response.json() : null
+    if (!response.ok) return 'unreachable'
+    return (await response.json()).database === 'ok' ? 'ok' : 'no-database'
   } catch {
-    return null
+    return 'unreachable'
   }
 }

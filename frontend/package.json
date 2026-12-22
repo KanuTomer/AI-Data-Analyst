@@ -1,7 +1,7 @@
 {
   "name": "logiquery-web",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,6 +11,7 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "@fontsource-variable/overpass": "^5.3.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

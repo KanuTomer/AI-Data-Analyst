@@ -18,6 +18,8 @@ Ask a logistics question in plain English and get back an answer, a result table
 gpt-6-luna | 3 model calls, 1 queries (0 failed) | 5,157 tokens | 4.4 s
 ```
 
+![The LogiQuery page: example questions on the left, an answer with its result table on the right](docs/screenshot.png)
+
 ## Architecture
 Every database query passes through the safe query tool. The model only ever asks for actions.
 
@@ -194,7 +196,7 @@ Start the API and the front end in two terminals, then open http://localhost:517
 cd frontend; npm install; npm run dev
 ```
 
-You type a question, or pick an example. The answer appears in plain English with a status label, which also explains refusals and questions the data can't answer. Below it are the result table and a "Show the SQL behind this answer" panel with a copy button. The API ([`api.py`](backend/logiquery/api.py)) has `POST /api/ask` and `GET /api/health`. In development Vite forwards `/api` to port 8000. Every question is logged to `logs/agent.jsonl` with `question_id: "web"`.
+You type a question, or pick an example. The answer appears in plain English above its result table, with the SQL one click away. Refusals, questions the data can't answer, failures, rate limits and a sleeping server each get their own explanation, and a running question can be cancelled. The page works with the keyboard and a screen reader, and in light and dark mode. The API ([`api.py`](backend/logiquery/api.py)) has `POST /api/ask` and `GET /api/health`. In development Vite forwards `/api` to port 8000. Every question is logged to `logs/agent.jsonl` with `question_id: "web"`.
 
 ### Command line
 Ask a question, run the 10 development questions, or run the benchmark:
