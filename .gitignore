@@ -11,3 +11,7 @@ __pycache__/
 # Runtime output
 logs/
 data/out/
+
+# Phase 4: local model weights and the training environment
+.venv-train/
+models/

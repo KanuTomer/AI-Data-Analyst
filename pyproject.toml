@@ -32,3 +32,4 @@ where = ["backend"]
 
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
+pythonpath = ["."]  # so tests can import finetune/
