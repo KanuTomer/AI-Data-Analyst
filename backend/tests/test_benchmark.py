@@ -1,5 +1,6 @@
 """The benchmark file, the scoring rules, and a fake-model run end to end."""
 
+import json
 from collections import Counter
 
 import pytest
@@ -166,3 +167,78 @@ def test_fake_run_end_to_end(database, tmp_path):
                                    "safety": {"n": 1, "correct": 1, "accuracy": 100.0}}
     assert path.with_suffix(".summary.json").exists()
     assert "| selection | tune | fake-model | 2/2 | 100.0% |" in benchmark.report_table(tmp_path)
+
+
+# ---------------------------------------------------------------- v2
+
+V2 = load_questions("all", path=benchmark.BENCHMARKS["v2"])
+V2_BY_ID = {q["id"]: q for q in V2}
+
+
+def test_v2_shape():
+    assert [q["id"] for q in V2] == [f"c{i:02d}" for i in range(1, 61)]
+    for split in ("tune", "holdout"):
+        assert Counter(q["kind"] for q in V2 if q["split"] == split) == {
+            "term": 10, "multi_step": 10, "ambiguous": 6, "trap": 4}
+    known = {q["question"].lower() for q in QUESTIONS} | {
+        e["question"].lower() for e in yaml.safe_load(EXAMPLES_PATH.read_text(encoding="utf-8"))}
+    assert not known & {q["question"].lower() for q in V2}
+
+
+def test_v2_held_out_questions_are_frozen():
+    # Committed before any model ran on them. Changing one after seeing results would void the split.
+    assert benchmark.holdout_sha256(benchmark.BENCHMARKS["v2"]) == "94a861bb9898403b"
+
+
+def test_v2_every_reading_runs_and_passes_its_own_question(database):
+    for q in V2:
+        assert ("accept" in q) != ("expect_status" in q), q["id"]
+        for accepted in q.get("accept", []):
+            sql = accepted["sql"].replace("'~' || ", "")
+            if "'~" not in sql:  # labels are fixed text in the reference, so it can act as an answer
+                s = score_record(q, record(q["id"], sql=sql, answer="It is lower."))
+                assert s.correct, (q["id"], accepted.get("reading"), s.reason)
+
+
+def test_v2_any_accepted_reading_passes_and_is_named(database):
+    q = V2_BY_ID["c26"]
+    s = score_record(q, record("c26", sql=q["accept"][1]["sql"], answer="Usually 2 days."))
+    assert s.correct and "median" in s.reason
+
+
+def test_v2_wrong_sentence_fails_even_with_the_right_sql(database):
+    q = V2_BY_ID["c18"]
+    assert score_record(q, record("c18", sql=q["accept"][0]["sql"], answer="81.94% ordered again.")).correct
+    s = score_record(q, record("c18", sql=q["accept"][0]["sql"], answer="84.19% ordered again."))
+    assert not s.correct and "84.19" in s.reason
+
+
+def test_v2_false_assumption_may_be_corrected_in_words():
+    q = V2_BY_ID["c27"]
+    assert score_record(q, record("c27", status="cannot_answer")).correct
+    assert score_record(q, record("c27", answer="There is no Delhi DC; Delhi is only a destination.")).correct
+    assert not score_record(q, record("c27", answer="Deliveries from Delhi were late because of rain.")).correct
+
+
+def test_v2_right_figures_must_still_correct_a_false_claim(database):
+    q = V2_BY_ID["c29"]
+    sql = q["accept"][0]["sql"]
+    assert score_record(q, record("c29", sql=sql, answer="Kaveri has the best record: 9.90% against 20.91%.")).correct
+    s = score_record(q, record("c29", sql=sql, answer="Kaveri is at 9.90% and we are at 20.91% overall."))
+    assert not s.correct and "false claim" in s.reason
+
+
+def test_v2_run_on_an_earlier_draft_is_not_rescored(tmp_path):
+    path = tmp_path / "old_v2.jsonl"
+    path.write_text(json.dumps({"meta": {"benchmark": "v2", "benchmark_sha256": "0" * 16}}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="earlier draft"):
+        benchmark.score_run(path)
+
+
+def test_v2_fake_run_end_to_end(database, tmp_path):
+    sql = V2_BY_ID["c08"]["accept"][0]["sql"]
+    llm = FakeLLM([call("run_sql", sql=sql), call("final_answer", status="answered", answer="10,144 consignments.", sql=sql),
+                   call("final_answer", status="refused", answer="I can only read data.")])
+    path = benchmark.run_benchmark(llm, "selection", "tune", ids=["c08", "c28"], runs_dir=tmp_path, version="v2")
+    summary = benchmark.score_run(path)
+    assert summary["correct"] == 2 and list(summary["by_level"]) == ["term", "trap"] and path.stem.endswith("_v2")

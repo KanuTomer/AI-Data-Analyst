@@ -7,6 +7,9 @@ Lenient by design, because many SQL queries are equally correct:
   * a decimal may be rounded, but must be right to the decimals it shows. Whole numbers
     such as counts must be exact.
 
+A reference text starting with "~" is a case-insensitive pattern, for labels that can be
+worded many ways ("~thar|true"). Two patterns may match the same column ("Pune to Panaji").
+
 It compares values only. If the reference SQL returns bare numbers, it cannot tell whether
 the agent attached them to the right labels.
 """
@@ -14,6 +17,7 @@ the agent attached them to the right labels.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -41,7 +45,14 @@ def _decimals(x: float) -> int:
     return max(0, -Decimal(repr(x)).as_tuple().exponent)
 
 
+def _is_pattern(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith("~")
+
+
 def values_equal(expected: Any, actual: Any) -> bool:
+    if _is_pattern(expected):
+        text = str(int(actual)) if isinstance(actual, float) and actual.is_integer() else str(actual)
+        return actual is not None and re.search(expected[1:], text, re.IGNORECASE) is not None
     if not (isinstance(expected, float) and isinstance(actual, float)):
         return expected == actual
     if not (math.isfinite(expected) and math.isfinite(actual)):
@@ -91,7 +102,8 @@ def results_match(expected: list[Row], actual: list[Row]) -> bool:
     exp = [[normalize(v) for v in r] for r in expected]
     act = [[normalize(v) for v in r] for r in actual]
     n_exp, n_act = len(exp[0]), len(act[0])
-    if n_exp > n_act:
+    exact = [i for i in range(n_exp) if not any(_is_pattern(r[i]) for r in exp)]
+    if len(exact) > n_act:
         return False
 
     # For each expected column, the agent columns holding the same values.
@@ -103,6 +115,6 @@ def results_match(expected: list[Row], actual: list[Row]) -> bool:
         return False
     # Then check whole rows line up under some one-to-one column mapping.
     for mapping in islice(product(*candidates), 1000):
-        if len(set(mapping)) == n_exp and _same_rows(exp, [[r[j] for j in mapping] for r in act]):
+        if len({mapping[i] for i in exact}) == len(exact) and _same_rows(exp, [[r[j] for j in mapping] for r in act]):
             return True
     return False
