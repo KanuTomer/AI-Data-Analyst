@@ -91,6 +91,22 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
   })
 }
 
+test('asking a question does not scroll a page that embeds the chat', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await mockApi(page, ANSWERED)
+  await page.route('**/embed', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<div style="height:150px"></div><iframe src="/" title="chat" width="900" height="650"></iframe><div style="height:3000px"></div>',
+    }),
+  )
+  await page.goto('/embed')
+  const chat = page.frameLocator('iframe')
+  await chat.locator('main button').first().click()
+  await expect(chat.getByText(ANSWERED.answer).first()).toBeInViewport()
+  expect(await page.evaluate(() => scrollY)).toBe(0)
+})
+
 test('a refused request explains that the app is read-only and shows no table', async ({ page }) => {
   await mockApi(page, {
     ...ANSWERED, status: 'refused', answer: 'I can only read data.', sql: null, columns: [], rows: [], row_count: 0,

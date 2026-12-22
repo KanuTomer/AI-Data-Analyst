@@ -1,0 +1,3 @@
+# Same bytes on every machine. eval/benchmark.yaml is identified by its hash in the
+# published results, so its line endings must never depend on the operating system.
+* text=auto eol=lf

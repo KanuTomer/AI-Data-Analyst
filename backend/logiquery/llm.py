@@ -45,7 +45,16 @@ class ModelTurn:
 
 
 class LLMError(RuntimeError):
-    """The model API failed or returned nothing usable."""
+    """The model API failed or returned nothing usable. The text can name accounts or keys,
+    so it goes to the logs and is never shown to a visitor."""
+
+
+class LLMTimeout(LLMError):
+    """The question's deadline passed while waiting for the model."""
+
+
+# Upper bound per model call, hidden reasoning included. Real answers use a few hundred.
+MAX_OUTPUT_TOKENS = 8_000
 
 
 class Conversation(Protocol):
@@ -56,4 +65,8 @@ class Conversation(Protocol):
 class LLMClient(Protocol):
     model: str
 
-    def start(self, system_prompt: str, tools: list[ToolSpec]) -> Conversation: ...
+    def start(self, system_prompt: str, tools: list[ToolSpec],
+              deadline: float | None = None) -> Conversation:
+        """`deadline` is a time.monotonic() value; past it, calls raise LLMTimeout.
+        None means wait as long as the provider needs (benchmark runs)."""
+        ...

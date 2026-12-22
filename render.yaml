@@ -8,7 +8,9 @@ services:
     # Editable install: the app reads db/data_dictionary.yaml and db/examples.yaml from the checkout.
     buildCommand: pip install -e .
     startCommand: uvicorn logiquery.api:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /api/health
+    autoDeployTrigger: checksPass  # deploy only what CI has tested
+    # No healthCheckPath: /api/health queries the database, and constant checks would keep
+    # the free Neon database awake and use up its monthly hours.
     envVars:
       - key: PYTHON_VERSION
         value: "3.14.3"
@@ -22,7 +24,7 @@ services:
       # The deployed front end's address, e.g. https://logiquery.vercel.app
       - key: ALLOWED_ORIGINS
         sync: false
-      # Render's proxy appends the caller's IP to X-Forwarded-For.
+      # Take the caller's IP from the proxy's headers (see ratelimit.py).
       - key: TRUST_PROXY
         value: "1"
       - key: RATE_LIMIT_PER_MINUTE

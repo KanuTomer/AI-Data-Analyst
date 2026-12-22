@@ -65,7 +65,8 @@ export default function App() {
 
   // Bring the newest question to the top, so its answer reads from the start.
   useEffect(() => {
-    latest.current?.scrollIntoView({ block: 'start' })
+    // Not scrollIntoView: inside an iframe, that also scrolls the page around it. Same for focus() below.
+    if (latest.current) window.scrollBy({ top: latest.current.getBoundingClientRect().top - 16 })
   }, [turns])
 
   const submit = useCallback(
@@ -81,7 +82,7 @@ export default function App() {
       setBusy(true)
       setAnnouncement('Working on it.')
       // The clicked button disappears, so move focus to the new question. Someone typing keeps theirs.
-      if (!typed) requestAnimationFrame(() => latest.current?.querySelector('h2')?.focus())
+      if (!typed) requestAnimationFrame(() => latest.current?.querySelector('h2')?.focus({ preventScroll: true }))
       const update = (change: Partial<Turn>) =>
         setTurns((t) => t.map((turn) => (turn.id === id ? { ...turn, ...change } : turn)))
       try {
@@ -94,7 +95,7 @@ export default function App() {
           setTurns((t) => t.filter((turn) => turn.id !== id))
           setDraft(q)
           setAnnouncement('Cancelled.')
-          input.current?.focus()
+          input.current?.focus({ preventScroll: true })
         } else {
           const error = e instanceof ApiError ? e.message : 'Something unexpected went wrong. Try again.'
           update({ error })

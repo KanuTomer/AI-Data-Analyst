@@ -6,11 +6,16 @@
 The model never touches the database. run_sql goes through run_safe_query,
 and a failed query's error message goes back to the model so it can repair
 the SQL (self-repair), up to a fixed number of failures.
+
+Every question is bounded: model calls, queries, failed queries, tokens, the size of
+what a query sends back to the model and, for the web app, time. An answer counts as
+"answered" only if a query that ran backs it up.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -18,8 +23,10 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+import psycopg
+
 from .db import agent_log_path
-from .llm import LLMClient, LLMError, ModelTurn, ToolCall, ToolResult, ToolSpec
+from .llm import LLMClient, LLMError, LLMTimeout, ModelTurn, ToolCall, ToolResult, ToolSpec
 from .safe_query import QueryResult, run_safe_query
 from .schema_docs import (
     SCHEMA_MODES,
@@ -30,7 +37,13 @@ from .schema_docs import (
     schema_context,
 )
 
-MAX_ROWS_TO_MODEL = 30  # the model sees a preview; the user sees the full (capped) result
+# The model sees a preview; the user sees the full (capped) result. Everything sent to the
+# model is sent again on each later step, so a large result is paid for several times.
+MAX_ROWS_TO_MODEL = 30
+MAX_CHARS_TO_MODEL = 20_000
+MAX_CELL_CHARS_TO_MODEL = 500
+
+log = logging.getLogger(__name__)
 
 _STEPS_WITH_DESCRIBE = """\
 1. Call describe_tables for the tables you need before writing SQL. Use only columns that exist.
@@ -111,6 +124,9 @@ TOOLS = [
 class AgentConfig:
     max_steps: int = 10            # model calls per question
     max_failed_queries: int = 3    # 1 means no self-repair
+    max_queries: int = 8           # run_sql calls per question; published runs needed at most 5
+    max_tokens: int = 40_000       # input + output per question; published runs needed at most 18,000
+    deadline_s: float | None = None  # time limit per question; set for the web app
     schema_mode: str = "selection"  # see schema_docs.SCHEMA_MODES
     examples: bool = True          # include the worked examples in db/examples.yaml
 
@@ -161,16 +177,47 @@ class AgentAnswer:
     elapsed_ms: float = 0.0
     waited_ms: float = 0.0  # rate-limit waits included in elapsed_ms
     trace: list[dict[str, Any]] = field(default_factory=list)
+    error: str | None = None  # technical detail for the logs; never shown to visitors
 
 
 def to_jsonable(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
     if isinstance(value, Decimal):
         return float(value)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
-    if isinstance(value, timedelta):
-        return str(value)
-    return value
+    if isinstance(value, (list, tuple)):
+        return [to_jsonable(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): to_jsonable(v) for k, v in value.items()}
+    return str(value)  # intervals, UUIDs, bytes, ...
+
+
+def _preview(result: QueryResult) -> dict[str, Any]:
+    """The part of a result the model sees: limited rows, limited cells, limited total size."""
+    cell_limit = min(MAX_CELL_CHARS_TO_MODEL, max(20, MAX_CHARS_TO_MODEL // max(1, len(result.columns))))
+    rows, size, shortened = [], 0, False
+    for row in result.rows[:MAX_ROWS_TO_MODEL]:
+        cells = []
+        for value in map(to_jsonable, row):
+            text = value if isinstance(value, str) else json.dumps(value)
+            if len(text) > cell_limit:
+                value, shortened = text[:cell_limit] + "...", True
+            cells.append(value)
+        size += len(json.dumps(cells))
+        if rows and size > MAX_CHARS_TO_MODEL:
+            break
+        rows.append(cells)
+    content: dict[str, Any] = {"columns": result.columns, "rows": rows, "row_count": result.row_count}
+    notes = []
+    if result.row_count > len(rows) or result.truncated:
+        notes.append(f"Showing {len(rows)} of {result.row_count}{'+' if result.truncated else ''} rows.")
+    if shortened:
+        notes.append("Long values are shortened here; the user sees them in full.")
+    if notes:
+        content["note"] = " ".join(notes)
+    return content
 
 
 class Agent:
@@ -191,11 +238,23 @@ class Agent:
         run = _Run(self, question, question_id)
         try:
             answer = run.loop()
+        except LLMTimeout as e:
+            answer = run.out_of_time(str(e))
         except LLMError as e:
-            answer = run.finish("error", f"The model API failed: {e}")
+            log.warning("Model API failed: %s", e)
+            answer = run.finish("error", "The AI service isn't responding properly. Please try again in a minute.",
+                                error=str(e))
+        except _DatabaseDown as e:
+            log.warning("Database unavailable: %s", e)
+            answer = run.finish("error", "The database isn't reachable right now. Please try again in a minute.",
+                                error=str(e))
         answer.elapsed_ms = (time.perf_counter() - started) * 1000
         _log(answer, question_id)
         return answer
+
+
+class _DatabaseDown(RuntimeError):
+    """An outage, not a bad query: retrying the SQL would not help."""
 
 
 class _Run:
@@ -207,35 +266,59 @@ class _Run:
         self.out = AgentAnswer(question=question, status="gave_up", answer="", model=agent.llm.model)
         self.results_by_sql: dict[str, QueryResult] = {}
         self.last_ok_sql: str | None = None
+        self.challenged = False  # the model has been told once that its answer lacks evidence
+        self.deadline = None if self.cfg.deadline_s is None else time.monotonic() + self.cfg.deadline_s
 
     def loop(self) -> AgentAnswer:
         convo = self.agent.llm.start(
-            build_system_prompt(self.cfg, self.agent._column_types), tools_for(self.cfg))
+            build_system_prompt(self.cfg, self.agent._column_types), tools_for(self.cfg), self.deadline)
         turn = self._count(convo.send_user(self.question))
         nudged = False
         while True:
             if not turn.tool_calls:
                 # Some providers may reply in plain text; ask once for final_answer.
-                if nudged or self.out.llm_calls >= self.cfg.max_steps:
-                    status = "answered" if self.last_ok_sql else "cannot_answer"
-                    return self.finish(status, turn.text.strip(), self.last_ok_sql)
+                if nudged:
+                    if self.last_ok_sql and turn.text.strip():
+                        return self.finish("answered", turn.text.strip(), self.last_ok_sql)
+                    return self.finish("gave_up", "I couldn't produce an answer backed by the data.")
                 nudged = True
+                if stopped := self._out_of_budget():
+                    return stopped
                 turn = self._count(convo.send_user("Please finish by calling the final_answer tool."))
                 continue
 
             results = []
             for call in turn.tool_calls:
                 if call.name == "final_answer":
-                    return self._final(call)
-                results.append(ToolResult(call, self._run_tool(call)))
+                    reply = self._final(call)
+                    if isinstance(reply, AgentAnswer):
+                        return reply
+                else:
+                    reply = self._run_tool(call)
+                results.append(ToolResult(call, reply))
 
             if self.out.failed_queries >= self.cfg.max_failed_queries:
                 return self.finish("gave_up", (
                     f"I could not write a working query after {self.out.failed_queries} attempts, "
                     "so I can't answer this reliably."))
-            if self.out.llm_calls >= self.cfg.max_steps:
-                return self.finish("gave_up", f"I stopped after {self.cfg.max_steps} steps without an answer.")
+            if stopped := self._out_of_budget():
+                return stopped
             turn = self._count(convo.send_tool_results(results))
+
+    def _out_of_budget(self) -> AgentAnswer | None:
+        """Checked before every further model call."""
+        if self.out.llm_calls >= self.cfg.max_steps:
+            return self.finish("gave_up", f"I stopped after {self.cfg.max_steps} steps without an answer.")
+        if self.out.input_tokens + self.out.output_tokens >= self.cfg.max_tokens:
+            return self.finish("gave_up", "This question needed more work than the demo allows. "
+                                          "Try a more specific one.")
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            return self.out_of_time("deadline reached between steps")
+        return None
+
+    def out_of_time(self, detail: str) -> AgentAnswer:
+        return self.finish("gave_up", "This took too long, so I stopped. Please try again, or ask something simpler.",
+                           error=detail)
 
     def _count(self, turn: ModelTurn) -> ModelTurn:
         self.out.llm_calls += 1
@@ -254,52 +337,68 @@ class _Run:
             except KeyError as e:
                 step["error"] = str(e.args[0])
                 return {"error": step["error"]}
+            except psycopg.OperationalError as e:  # column types are read from the database
+                raise _DatabaseDown(str(e)) from e
             return {"schema": text}
 
         if call.name == "run_sql":
             sql = str(call.args.get("sql", ""))
+            if self.out.sql_attempts >= self.cfg.max_queries:
+                step["error"] = f"The limit of {self.cfg.max_queries} queries per question is reached."
+                return {"error": step["error"] + " Call final_answer with what you have."}
             result = self._query(sql)
             step.update(ok=result.ok, rows=result.row_count, error_kind=result.error_kind,
                         error=result.error)
             if not result.ok:
-                self.out.failed_queries += 1
-                left = self.cfg.max_failed_queries - self.out.failed_queries
-                return {"error": result.error, "attempts_left": max(left, 0)}
+                return self._failed(result)
             self.last_ok_sql = sql
-            preview = [[to_jsonable(v) for v in row] for row in result.rows[:MAX_ROWS_TO_MODEL]]
-            content: dict[str, Any] = {"columns": result.columns, "rows": preview,
-                                       "row_count": result.row_count}
-            if result.row_count > MAX_ROWS_TO_MODEL or result.truncated:
-                content["note"] = (f"Showing {len(preview)} of {result.row_count}"
-                                   f"{'+' if result.truncated else ''} rows.")
-            return content
+            return _preview(result)
 
         step["error"] = f"Unknown tool {call.name!r}."
         return {"error": step["error"] + " Use describe_tables, run_sql or final_answer."}
 
+    def _failed(self, result: QueryResult) -> dict[str, Any]:
+        self.out.failed_queries += 1
+        return {"error": result.error,
+                "attempts_left": max(self.cfg.max_failed_queries - self.out.failed_queries, 0)}
+
     def _query(self, sql: str) -> QueryResult:
         self.out.sql_attempts += 1
         result = self.agent._run_query(sql, question_id=self.question_id)
+        if result.error_kind == "connection":
+            raise _DatabaseDown(result.error or "connection failed")
         if result.ok:
             self.results_by_sql[sql] = result
         return result
 
-    def _final(self, call: ToolCall) -> AgentAnswer:
-        status = str(call.args.get("status", "answered"))
-        if status not in ("answered", "cannot_answer", "refused"):
-            status = "answered"
-        answer = str(call.args.get("answer", "")).strip()
-        sql = str(call.args.get("sql") or "").strip() or None
+    def _final(self, call: ToolCall) -> AgentAnswer | dict[str, Any]:
+        """Finish, or return an error for the model if the answer is incomplete or unsupported."""
         self.out.trace.append({"tool": "final_answer", "args": call.args})
+        status, answer = str(call.args.get("status", "")), str(call.args.get("answer", "")).strip()
+        sql = str(call.args.get("sql") or "").strip() or self.last_ok_sql
+        if status not in ("answered", "cannot_answer", "refused") or not answer:
+            return self._challenge("final_answer needs a status (answered, cannot_answer or refused) and an answer.")
         if status != "answered":
             return self.finish(status, answer)
-        return self.finish(status, answer, sql or self.last_ok_sql)
+        if not sql:
+            return self._challenge("No query supports this answer. Get the numbers with run_sql, "
+                                   "or use status cannot_answer.")
+        # Show the user the result of the exact SQL the answer is based on.
+        result = self.results_by_sql.get(sql) or self._query(sql)
+        if not result.ok:
+            return self._failed(result)
+        return self.finish(status, answer, sql, result)
 
-    def finish(self, status: str, answer: str, sql: str | None = None) -> AgentAnswer:
-        self.out.status, self.out.answer, self.out.sql = status, answer, sql
-        if sql:
-            # Show the user the result of the exact SQL the answer is based on.
-            self.out.result = self.results_by_sql.get(sql) or self._query(sql)
+    def _challenge(self, problem: str) -> AgentAnswer | dict[str, Any]:
+        if self.challenged:
+            return self.finish("gave_up", "I couldn't produce an answer backed by the data.", error=problem)
+        self.challenged = True
+        return {"error": problem}
+
+    def finish(self, status: str, answer: str, sql: str | None = None,
+               result: QueryResult | None = None, error: str | None = None) -> AgentAnswer:
+        self.out.status, self.out.answer, self.out.sql, self.out.error = status, answer, sql, error
+        self.out.result = result or (self.results_by_sql.get(sql) if sql else None)
         return self.out
 
 
@@ -321,6 +420,7 @@ def _log(answer: AgentAnswer, question_id: str | None) -> None:
         "input_tokens": answer.input_tokens,
         "output_tokens": answer.output_tokens,
         "elapsed_ms": round(answer.elapsed_ms, 1),
+        "error": answer.error,
     }
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
