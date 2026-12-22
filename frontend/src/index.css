@@ -1,20 +1,23 @@
+/* Colours come from Indian highways: direction-board green, milestone yellow, road-paint white, asphalt. */
 :root {
-  --bg: #f6f7f9;
+  --sign: #0b5d3b;
+  --sign-text: #ffffff;
+  --milestone: #f2b705;
+
+  --bg: #f1f4f2;
   --surface: #ffffff;
-  --text: #1c2430;
-  --muted: #5d6877;
-  --border: #dde2e8;
-  --accent: #1f5fbf;
-  --accent-text: #ffffff;
-  --ok-bg: #e5f4ea;
-  --ok-text: #1d6b39;
-  --warn-bg: #fdf1dc;
-  --warn-text: #8a5300;
-  --bad-bg: #fbe5e5;
-  --bad-text: #a32323;
-  --code-bg: #f0f2f5;
+  --text: #1d2422;
+  --muted: #55605c;
+  --line: #ccd4d0;
+  --control-line: #75817c;
+  --link: #0b5d3b;
+  --warn: #7a4b00;
+  --bad: #a3231f;
+  --focus: #0b5d3b;
+
   color-scheme: light dark;
-  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  font-family: 'Overpass Variable', 'Segoe UI', system-ui, sans-serif;
+  font-size: 1.0625rem;
   line-height: 1.5;
   color: var(--text);
   background: var(--bg);
@@ -22,20 +25,16 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #14181e;
-    --surface: #1c222a;
-    --text: #e6e9ee;
-    --muted: #9aa5b3;
-    --border: #2f3843;
-    --accent: #5b9cf5;
-    --accent-text: #0b1220;
-    --ok-bg: #173323;
-    --ok-text: #8fd9a8;
-    --warn-bg: #3a2c12;
-    --warn-text: #f2c06b;
-    --bad-bg: #3d1a1a;
-    --bad-text: #f19a9a;
-    --code-bg: #12161b;
+    --bg: #171c1a;
+    --surface: #202725;
+    --text: #e9edeb;
+    --muted: #a8b3ae;
+    --line: #38423e;
+    --control-line: #7d8a84;
+    --link: #7fd4a8;
+    --warn: #f0c063;
+    --bad: #f29b96;
+    --focus: #f2b705;
   }
 }
 
@@ -47,34 +46,21 @@ body {
   margin: 0;
 }
 
-button {
-  font: inherit;
-  cursor: pointer;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.55rem 1.1rem;
-  background: var(--accent);
-  color: var(--accent-text);
-  font-weight: 600;
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
-button:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-button.secondary {
-  background: transparent;
-  color: var(--text);
-  border-color: var(--border);
-  font-weight: 500;
-}
-
-button:focus-visible,
-textarea:focus-visible,
-summary:focus-visible {
-  outline: 2px solid var(--accent);
+:focus-visible {
+  outline: 3px solid var(--focus);
   outline-offset: 2px;
+}
+
+h2:focus {
+  outline: none; /* focused by script to set the reading position, not a control */
 }
 
 .visually-hidden {
@@ -82,265 +68,399 @@ summary:focus-visible {
   width: 1px;
   height: 1px;
   overflow: hidden;
-  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+button {
+  font: inherit;
+  font-weight: 700;
+  min-height: 2.75rem;
+  padding: 0.35rem 1.15rem 0.2rem; /* Overpass sits high on its line */
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--sign);
+  color: var(--sign-text);
+  cursor: pointer;
+}
+
+button:disabled {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+button.secondary {
+  background: transparent;
+  border-color: var(--control-line);
+  color: var(--text);
+  font-weight: 600;
+}
+
+button.secondary:disabled {
+  border-color: var(--line);
+  color: var(--muted);
+}
+
+button.small {
+  min-height: 2.25rem;
+  padding-inline: 0.8rem;
+  font-size: 0.95rem;
 }
 
 .app {
-  max-width: 880px;
+  max-width: 58rem;
+  min-height: 100dvh;
   margin: 0 auto;
-  min-height: 100vh;
+  padding: 1.25rem 1.25rem 0;
   display: flex;
   flex-direction: column;
-  padding: 1.5rem 1rem 0;
 }
 
-.header {
+/* The direction board: the one loud thing on the page. It shrinks once there are answers to read. */
+.sign {
+  background: var(--sign);
+  color: var(--sign-text);
+  border-radius: 14px;
+  padding: 1.35rem 1.75rem 1.25rem;
+  box-shadow: inset 0 0 0 5px var(--sign), inset 0 0 0 8px var(--sign-text);
+}
+
+.sign-top {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  align-items: flex-start;
-  gap: 1rem;
+  align-items: baseline;
+  gap: 0.25rem 1.5rem;
 }
 
-h1 {
-  margin: 0;
-  font-size: 1.6rem;
+.sign h1 {
+  font-size: 1.25rem;
+  font-weight: 800;
 }
 
-.tagline {
-  margin: 0.2rem 0 0;
-  color: var(--muted);
+.sign nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1rem 1.25rem;
 }
 
-.notice {
-  margin: 1rem 0 0;
-  padding: 0.6rem 0.9rem;
+.sign a {
+  color: inherit;
+  font-size: 0.95rem;
+  padding-block: 0.3rem;
+  text-underline-offset: 0.25em;
+}
+
+.sign a:hover {
+  text-decoration-thickness: 2px;
+}
+
+.sign :focus-visible {
+  outline-color: var(--milestone);
+}
+
+.pitch {
+  margin-top: 1rem;
+  max-width: 26ch;
+  font-size: clamp(1.8rem, 1.3rem + 2.2vw, 2.7rem);
+  font-weight: 800;
+  line-height: 1.08;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+.how {
+  margin-top: 0.7rem;
+  max-width: 60ch;
+}
+
+.sign.compact {
+  padding: 0.8rem 1.25rem 0.65rem;
   border-radius: 8px;
+  box-shadow: none;
+}
+
+.banner {
+  margin-top: 1rem;
+  padding: 0.7rem 1rem 0.6rem;
+  border-left: 5px solid var(--bad);
   background: var(--surface);
-  border: 1px solid var(--border);
-  color: var(--muted);
-  font-size: 0.9rem;
 }
 
-.notice.problem {
-  background: var(--bad-bg);
-  color: var(--bad-text);
-  border-color: transparent;
+.banner.calm {
+  border-color: var(--milestone);
 }
 
-.thread {
+main {
   flex: 1;
-  padding: 1.5rem 0;
+  padding: 1.4rem 0 1.25rem;
 }
 
-.welcome h2 {
-  font-size: 1rem;
-  margin: 0 0 0.75rem;
+.welcome > h2 {
+  font-size: 1.25rem;
 }
 
-.examples {
+.example-groups {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-  gap: 0.6rem;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: 1.25rem 2rem;
+  margin: 0.8rem 0 1.1rem;
+}
+
+.example-groups h3 {
+  font-size: 1rem;
+  color: var(--muted);
+  font-weight: 600;
 }
 
 button.example {
+  display: block;
+  width: 100%;
+  padding: 0.6rem 0 0.45rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+  color: var(--link);
+  font-weight: 600;
   text-align: left;
-  background: var(--surface);
-  color: var(--text);
-  border-color: var(--border);
-  font-weight: 400;
-  padding: 0.75rem 0.9rem;
 }
 
-button.example:hover:not(:disabled) {
-  border-color: var(--accent);
+button.example:hover {
+  border-bottom-color: currentColor;
 }
 
-.hint {
+.note {
   color: var(--muted);
-  font-size: 0.9rem;
-  margin: 0.5rem 0;
+  font-size: 0.95rem;
+  max-width: 75ch;
 }
 
 .turn {
-  margin-bottom: 1.75rem;
+  scroll-margin-top: 1rem;
+  padding-bottom: 2rem;
 }
 
-.question {
-  margin: 0 0 0.6rem auto;
-  width: fit-content;
-  max-width: 85%;
-  padding: 0.6rem 0.9rem;
-  border-radius: 12px 12px 2px 12px;
-  background: var(--accent);
-  color: var(--accent-text);
-  white-space: pre-wrap;
+.turn + .turn {
+  border-top: 1px solid var(--line);
+  padding-top: 1.75rem;
 }
 
-.answer-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 1rem;
+.turn h2 {
+  font-size: 1.35rem;
+  line-height: 1.3;
+  max-width: 45ch;
 }
 
-.badge {
-  display: inline-block;
-  font-size: 0.78rem;
-  font-weight: 600;
-  padding: 0.15rem 0.55rem;
-  border-radius: 999px;
+.answer {
+  margin-top: 0.75rem;
+  display: grid;
+  gap: 0.7rem;
+  justify-items: start;
 }
 
-.badge.ok {
-  background: var(--ok-bg);
-  color: var(--ok-text);
-}
-
-.badge.warn {
-  background: var(--warn-bg);
-  color: var(--warn-text);
-}
-
-.badge.bad {
-  background: var(--bad-bg);
-  color: var(--bad-text);
+.answer > * {
+  max-width: 100%;
+  min-width: 0;
 }
 
 .answer-text {
-  margin: 0.6rem 0;
-  font-size: 1.02rem;
+  max-width: 68ch;
   white-space: pre-wrap;
 }
 
+.status {
+  font-weight: 700;
+}
+
+.status.warn {
+  color: var(--warn);
+}
+
+.status.bad {
+  color: var(--bad);
+}
+
 .result {
-  margin-top: 0.75rem;
+  width: 100%;
+}
+
+.table-frame {
+  position: relative;
+  margin-bottom: 0.45rem;
+}
+
+/* Fades the right edge while there are more columns to see. */
+.table-frame.more-right::after {
+  content: '';
+  position: absolute;
+  inset: 1px 1px 1px auto;
+  width: 3.5rem;
+  background: linear-gradient(to right, transparent, var(--surface));
+  pointer-events: none;
 }
 
 .table-scroll {
-  max-height: 360px;
+  max-height: 24rem;
   overflow: auto;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
 }
 
 table {
   border-collapse: collapse;
   width: 100%;
-  font-size: 0.9rem;
+  font-size: 1rem;
 }
 
 th,
 td {
-  padding: 0.45rem 0.7rem;
+  padding: 0.55rem 0.9rem 0.4rem;
   text-align: left;
-  border-bottom: 1px solid var(--border);
   white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+}
+
+td {
+  max-width: 28rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 th {
   position: sticky;
   top: 0;
   background: var(--surface);
-  font-weight: 600;
+  box-shadow: inset 0 -2px 0 var(--text);
+  font-weight: 700;
 }
 
-td.num,
-th.num {
+.num {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
 tbody tr:last-child td {
-  border-bottom: none;
-}
-
-.table-note,
-.stats {
-  margin: 0.4rem 0 0;
-  color: var(--muted);
-  font-size: 0.8rem;
+  border-bottom: 0;
 }
 
 .sql-panel {
-  margin-top: 0.75rem;
+  width: 100%;
 }
 
 .sql-panel summary {
-  cursor: pointer;
-  color: var(--accent);
-  font-size: 0.9rem;
   width: fit-content;
+  padding-block: 0.45rem;
+  color: var(--link);
+  font-weight: 600;
+  cursor: pointer;
 }
 
-.sql-body {
-  position: relative;
-  margin-top: 0.5rem;
-}
-
-.sql-body pre {
-  margin: 0;
-  padding: 0.8rem;
-  padding-right: 4.5rem;
-  background: var(--code-bg);
-  border-radius: 8px;
-  overflow-x: auto;
-  font-size: 0.82rem;
-}
-
-button.copy {
-  position: absolute;
-  top: 0.5rem;
-  right: 0.5rem;
-  padding: 0.2rem 0.6rem;
-  font-size: 0.78rem;
+.sql-panel pre {
+  margin: 0.25rem 0 0.6rem;
+  padding: 0.9rem 1rem;
   background: var(--surface);
-  color: var(--text);
-  border-color: var(--border);
-  font-weight: 500;
+  border: 1px solid var(--line);
+  font: 0.9rem/1.55 ui-monospace, 'Cascadia Code', Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
-.thinking {
+.pending {
+  margin-top: 1rem;
+  display: grid;
+  gap: 0.7rem;
+  justify-items: start;
   color: var(--muted);
-  margin: 0;
 }
 
-.dots::after {
-  content: '';
-  animation: dots 1.2s steps(4, end) infinite;
+/* Lane markings that move while a question runs. */
+.road {
+  width: min(100%, 20rem);
+  height: 4px;
+  background: linear-gradient(to right, var(--milestone) 28px, transparent 28px) 0 0 / 48px 100%;
+  animation: drive 0.9s linear infinite reverse;
 }
 
-@keyframes dots {
-  0% { content: ''; }
-  25% { content: '.'; }
-  50% { content: '..'; }
-  75% { content: '...'; }
+@keyframes drive {
+  to {
+    background-position-x: 48px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dots::after {
+  .road {
     animation: none;
-    content: '...';
   }
 }
 
 .composer {
   position: sticky;
   bottom: 0;
+  padding: 0.75rem 0 0.9rem;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+
+.composer-row {
   display: flex;
   gap: 0.6rem;
-  align-items: flex-end;
-  padding: 0.9rem 0 1.2rem;
-  background: var(--bg);
+  align-items: stretch;
 }
 
 .composer textarea {
   flex: 1;
-  font: inherit;
+  min-width: 0;
+  min-height: 2.75rem;
+  max-height: 9rem;
+  field-sizing: content;
   resize: none;
-  padding: 0.65rem 0.8rem;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  font: inherit;
+  padding: 0.7rem 0.9rem 0.45rem;
   color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--control-line);
+  border-radius: 6px;
+}
+
+.composer textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.composer .note {
+  margin-top: 0.5rem;
+  font-size: 0.875rem;
+}
+
+@media (max-width: 36rem) {
+  :root {
+    font-size: 1rem;
+  }
+
+  .app {
+    padding: 0.75rem 0.9rem 0;
+  }
+
+  .sign {
+    padding: 1.3rem 1.35rem 1.25rem;
+  }
+
+  .sign.compact {
+    padding: 0.7rem 1rem 0.5rem;
+  }
+
+  .pitch {
+    margin-top: 1rem;
+  }
+
+  .composer {
+    padding-bottom: 0.7rem;
+  }
+
+  .composer-row button {
+    padding-inline: 0.9rem;
+  }
 }

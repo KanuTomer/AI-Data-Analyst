@@ -1,14 +1,28 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { ApiError, ask, health, type AskResponse } from './api'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { ApiError, ask, checkServer, type AskResponse, type ServerState } from './api'
 import { AnswerCard } from './components/AnswerCard'
+import { Pending } from './components/Pending'
+import { statusLabel } from './status'
+
+const REPO = 'https://github.com/KanuTomer/AI-Data-Analyst'
 
 const EXAMPLES = [
-  'Which transporter has the highest late-delivery rate?',
-  'How many shipments are still in transit?',
-  'Which 5 routes had the most late deliveries in 2026?',
-  'What is the average delivery time in days for each vehicle type?',
-  'How many orders were placed each month in 2026?',
-  'Which distribution centre dispatched the most tonnes this year?',
+  {
+    title: 'Late deliveries',
+    questions: [
+      'Which transporter has the highest late-delivery rate?',
+      'Which 5 routes had the most late deliveries in 2026?',
+    ],
+  },
+  {
+    title: 'Volume and speed',
+    questions: [
+      'How many shipments are still in transit?',
+      'What is the average delivery time in days for each vehicle type?',
+      'How many orders were placed each month in 2026?',
+    ],
+  },
+  { title: 'Try to break it', questions: ['Delete all cancelled orders'] },
 ]
 
 interface Turn {
@@ -22,38 +36,76 @@ export default function App() {
   const [turns, setTurns] = useState<Turn[]>([])
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
-  const [serverProblem, setServerProblem] = useState<string | null>(null)
+  const [server, setServer] = useState<ServerState | 'checking'>('checking')
+  const [slowStart, setSlowStart] = useState(false)
+  const [announcement, setAnnouncement] = useState('')
   const nextId = useRef(1)
-  const bottom = useRef<HTMLDivElement>(null)
+  const cancel = useRef<AbortController | null>(null)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const latest = useRef<HTMLElement>(null)
 
+  // Wake the server as soon as the page opens, and keep checking while it is unreachable.
   useEffect(() => {
-    health().then((h) => {
-      if (h === null) setServerProblem("Can't reach the LogiQuery server, so questions won't work yet.")
-      else if (h.database !== 'ok') setServerProblem('The database is not available, so questions will fail.')
-    })
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout>
+    const check = async () => {
+      const state = await checkServer()
+      if (stopped) return
+      setServer(state)
+      if (state !== 'ok') timer = setTimeout(check, 10_000)
+    }
+    check()
+    const slow = setTimeout(() => setSlowStart(true), 3000)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+      clearTimeout(slow)
+    }
   }, [])
 
+  // Bring the newest question to the top, so its answer reads from the start.
   useEffect(() => {
-    bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    latest.current?.scrollIntoView({ block: 'start' })
   }, [turns])
 
-  async function submit(question: string) {
-    const q = question.trim()
-    if (!q || busy) return
-    const id = nextId.current++
-    setTurns((t) => [...t, { id, question: q }])
-    setDraft('')
-    setBusy(true)
-    try {
-      const response = await ask(q)
-      setTurns((t) => t.map((turn) => (turn.id === id ? { ...turn, response } : turn)))
-    } catch (e) {
-      const error = e instanceof ApiError ? e.message : 'Something unexpected went wrong. Please try again.'
-      setTurns((t) => t.map((turn) => (turn.id === id ? { ...turn, error } : turn)))
-    } finally {
-      setBusy(false)
-    }
-  }
+  const submit = useCallback(
+    async (question: string) => {
+      const q = question.trim()
+      if (!q || busy) return
+      const id = nextId.current++
+      const controller = new AbortController()
+      cancel.current = controller
+      const typed = document.activeElement === input.current
+      setTurns((t) => [...t, { id, question: q }])
+      setDraft('')
+      setBusy(true)
+      setAnnouncement('Working on it.')
+      // The clicked button disappears, so move focus to the new question. Someone typing keeps theirs.
+      if (!typed) requestAnimationFrame(() => latest.current?.querySelector('h2')?.focus())
+      const update = (change: Partial<Turn>) =>
+        setTurns((t) => t.map((turn) => (turn.id === id ? { ...turn, ...change } : turn)))
+      try {
+        const response = await ask(q, controller.signal)
+        setServer((s) => (s === 'checking' || s === 'unreachable' ? 'ok' : s))
+        update({ response })
+        setAnnouncement(`${statusLabel(response.status)}: ${response.answer}`)
+      } catch (e) {
+        if (controller.signal.aborted) {
+          setTurns((t) => t.filter((turn) => turn.id !== id))
+          setDraft(q)
+          setAnnouncement('Cancelled.')
+          input.current?.focus()
+        } else {
+          const error = e instanceof ApiError ? e.message : 'Something unexpected went wrong. Try again.'
+          update({ error })
+          setAnnouncement(`No answer: ${error}`)
+        }
+      } finally {
+        setBusy(false)
+      }
+    },
+    [busy],
+  )
 
   function onSubmit(e: FormEvent) {
     e.preventDefault()
@@ -61,98 +113,134 @@ export default function App() {
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       submit(draft)
     }
   }
 
+  const started = turns.length > 0
+
   return (
     <div className="app">
-      <header className="header">
-        <div>
+      <header className={started ? 'sign compact' : 'sign'}>
+        <div className="sign-top">
           <h1>LogiQuery</h1>
-          <p className="tagline">Ask questions about the tyre distribution network in plain English.</p>
+          <nav aria-label="About this project">
+            <a href={REPO}>Source code</a>
+            <a href={`${REPO}#evaluation`}>Test results</a>
+            <a href={`${REPO}#security-defence-in-depth`}>Safety design</a>
+          </nav>
         </div>
-        {turns.length > 0 && (
-          <button type="button" className="secondary" onClick={() => setTurns([])} disabled={busy}>
-            Clear
-          </button>
+        {!started && (
+          <>
+            <p className="pitch">Ask a tyre company about its deliveries, in plain English.</p>
+            <p className="how">
+              An AI agent writes the SQL, a safety layer checks it, and you see the answer with the query behind it.
+            </p>
+          </>
         )}
       </header>
 
-      <p className="notice">
-        Answers are written by an AI from <strong>synthetic data</strong> and can be wrong. Each answer shows the
-        table and the SQL it came from, so you can check it.
-      </p>
-      {serverProblem && (
-        <p className="notice problem" role="alert">
-          {serverProblem}
+      {server === 'unreachable' && !busy && (
+        <p className="banner" role="alert">
+          Can't reach the LogiQuery server right now. This page keeps checking.
+        </p>
+      )}
+      {server === 'no-database' && (
+        <p className="banner" role="alert">
+          The database isn't available right now, so questions will fail. This page keeps checking.
+        </p>
+      )}
+      {server === 'checking' && slowStart && !busy && (
+        <p className="banner calm" role="status">
+          Waking the server. It sleeps when nobody is using the demo and can take up to a minute. You can ask now;
+          your question will wait.
         </p>
       )}
 
-      <main className="thread" aria-live="polite">
-        {turns.length === 0 && (
-          <section className="welcome">
-            <h2>Try one of these</h2>
-            <div className="examples">
-              {EXAMPLES.map((q) => (
-                <button key={q} type="button" className="example" onClick={() => submit(q)} disabled={busy}>
-                  {q}
-                </button>
+      <main>
+        {!started && (
+          <section className="welcome" aria-labelledby="welcome-title">
+            <h2 id="welcome-title">Start with one of these</h2>
+            <div className="example-groups">
+              {EXAMPLES.map((group) => (
+                <div key={group.title}>
+                  <h3>{group.title}</h3>
+                  {group.questions.map((q) => (
+                    <button key={q} type="button" className="example" onClick={() => submit(q)}>
+                      {q}
+                    </button>
+                  ))}
+                </div>
               ))}
             </div>
-            <p className="hint">
-              The data covers orders, shipments, routes, transporters, customers and distribution centres from
-              January 2025 to 30 November 2026.
+            <p className="note">
+              The data covers 20 distribution centres in India, 15 transporters and 50,000 shipments, from January
+              2025 to 30 November 2026, which counts as today.
             </p>
           </section>
         )}
 
-        {turns.map((turn) => (
-          <div key={turn.id} className="turn">
-            <p className="question">{turn.question}</p>
+        {turns.map((turn, i) => (
+          <article key={turn.id} className="turn" ref={i === turns.length - 1 ? latest : undefined}>
+            <h2 tabIndex={-1}>{turn.question}</h2>
             {turn.response && (
-              <AnswerCard response={turn.response} onRetry={busy ? undefined : () => submit(turn.question)} />
+              <AnswerCard
+                question={turn.question}
+                response={turn.response}
+                onRetry={busy ? undefined : () => submit(turn.question)}
+              />
             )}
             {turn.error && (
-              <article className="answer-card">
-                <span className="badge bad">Couldn't get an answer</span>
+              <div className="answer">
+                <p className="status bad">No answer</p>
                 <p className="answer-text">{turn.error}</p>
                 {!busy && (
                   <button type="button" className="secondary" onClick={() => submit(turn.question)}>
                     Try again
                   </button>
                 )}
-              </article>
+              </div>
             )}
             {!turn.response && !turn.error && (
-              <p className="thinking">
-                Looking at the data<span className="dots" aria-hidden="true" />
-              </p>
+              <Pending serverAwake={server === 'ok'} onCancel={() => cancel.current?.abort()} />
             )}
-          </div>
+          </article>
         ))}
-        <div ref={bottom} />
       </main>
+      <p className="visually-hidden" role="status">
+        {announcement}
+      </p>
 
       <form className="composer" onSubmit={onSubmit}>
-        <label htmlFor="question" className="visually-hidden">
-          Your question
-        </label>
-        <textarea
-          id="question"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={onKeyDown}
-          placeholder="Ask a question, e.g. Which routes into the North-East run late most often?"
-          rows={2}
-          maxLength={500}
-          disabled={busy}
-        />
-        <button type="submit" disabled={busy || !draft.trim()}>
-          {busy ? 'Working…' : 'Ask'}
-        </button>
+        <div className="composer-row">
+          <label htmlFor="question" className="visually-hidden">
+            Your question
+          </label>
+          <textarea
+            id="question"
+            ref={input}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={onKeyDown}
+            placeholder="Ask about deliveries, routes or costs"
+            rows={1}
+            maxLength={500}
+          />
+          <button type="submit" disabled={busy || !draft.trim()}>
+            Ask
+          </button>
+          {started && (
+            <button type="button" className="secondary" onClick={() => setTurns([])} disabled={busy}>
+              Clear
+            </button>
+          )}
+        </div>
+        <p className="note">
+          The company and its data are invented. Answers come from an AI and can be wrong. Questions are logged, so
+          leave out personal details.
+        </p>
       </form>
     </div>
   )

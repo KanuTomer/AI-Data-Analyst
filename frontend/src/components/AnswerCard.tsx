@@ -1,78 +1,74 @@
 import { useState } from 'react'
-import type { AskResponse, Status } from '../api'
+import type { AskResponse } from '../api'
+import { formatSql } from '../format'
+import { STATUS } from '../status'
 import { ResultTable } from './ResultTable'
 
-// Plain-English labels, so a non-technical reader knows what happened and what to do next.
-const STATUS: Record<Status, { label: string; tone: 'ok' | 'warn' | 'bad'; hint?: string }> = {
-  answered: { label: 'Answered', tone: 'ok' },
-  cannot_answer: {
-    label: "The data can't answer this",
-    tone: 'warn',
-    hint: 'Try asking about orders, shipments, routes, transporters, customers or distribution centres.',
-  },
-  refused: {
-    label: 'Not allowed',
-    tone: 'warn',
-    hint: 'LogiQuery can only read data. It never changes or deletes anything.',
-  },
-  gave_up: {
-    label: "Couldn't work this out",
-    tone: 'bad',
-    hint: 'Try rewording the question, or make it more specific (for example, add a date range).',
-  },
-  error: { label: 'Something went wrong', tone: 'bad', hint: 'Please try again in a moment.' },
+interface Props {
+  question: string
+  response: AskResponse
+  onRetry?: () => void
 }
 
-export function AnswerCard({ response, onRetry }: { response: AskResponse; onRetry?: () => void }) {
+export function AnswerCard({ question, response, onRetry }: Props) {
   const status = STATUS[response.status] ?? STATUS.error
-  const { stats } = response
+  const failed = response.status === 'error' || response.status === 'gave_up'
 
   return (
-    <article className="answer-card">
-      <span className={`badge ${status.tone}`}>{status.label}</span>
+    <div className="answer">
+      {status.label && <p className={`status ${status.tone}`}>{status.label}</p>}
       <p className="answer-text">{response.answer}</p>
-      {status.hint && <p className="hint">{status.hint}</p>}
-      {response.status === 'error' && onRetry && (
+      {status.hint && <p className="note">{status.hint}</p>}
+      {failed && onRetry && (
         <button type="button" className="secondary" onClick={onRetry}>
           Try again
         </button>
       )}
 
       <ResultTable
+        label={question}
         columns={response.columns}
         rows={response.rows}
         rowCount={response.row_count}
         truncated={response.truncated}
       />
 
-      {response.sql && <SqlPanel sql={response.sql} />}
-
-      <p className="stats">
-        {stats.model} · {stats.sql_attempts} {stats.sql_attempts === 1 ? 'query' : 'queries'}
-        {stats.failed_queries > 0 && ` (${stats.failed_queries} fixed after an error)`} · {stats.seconds} s
-      </p>
-    </article>
+      {response.sql && <SqlPanel sql={formatSql(response.sql)} />}
+      {response.status !== 'error' && <p className="note">{describeRun(response)}</p>}
+    </div>
   )
 }
 
+function describeRun({ status, stats }: AskResponse): string {
+  const model = stats.model.split(' (')[0]
+  const seconds = `${stats.seconds.toFixed(1)} s`
+  const queries = (n: number) => (n === 1 ? '1 query' : `${n} queries`)
+  if (stats.sql_attempts === 0) return `${model} decided this in ${seconds} without running a query.`
+  if (status !== 'answered') return `${model} ran ${queries(stats.sql_attempts)} in ${seconds}.`
+  const repaired = stats.failed_queries > 0 ? `, after fixing ${stats.failed_queries} that failed` : ''
+  return `${model} answered in ${seconds} with ${queries(stats.sql_attempts - stats.failed_queries)}${repaired}.`
+}
+
 function SqlPanel({ sql }: { sql: string }) {
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useState<'yes' | 'failed' | null>(null)
   const copy = async () => {
-    await navigator.clipboard.writeText(sql)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1500)
+    try {
+      await navigator.clipboard.writeText(sql)
+      setCopied('yes')
+    } catch {
+      setCopied('failed')
+    }
+    setTimeout(() => setCopied(null), 2000)
   }
   return (
     <details className="sql-panel">
       <summary>Show the SQL behind this answer</summary>
-      <div className="sql-body">
-        <button type="button" className="copy" onClick={copy}>
-          {copied ? 'Copied' : 'Copy'}
-        </button>
-        <pre>
-          <code>{sql.trim()}</code>
-        </pre>
-      </div>
+      <pre tabIndex={0} aria-label="SQL query">
+        <code>{sql}</code>
+      </pre>
+      <button type="button" className="secondary small" onClick={copy}>
+        {copied === 'yes' ? 'Copied' : copied === 'failed' ? 'Select the text to copy' : 'Copy SQL'}
+      </button>
     </details>
   )
 }
