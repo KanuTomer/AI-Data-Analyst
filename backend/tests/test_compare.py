@@ -87,3 +87,22 @@ def test_a_date_equals_the_same_day_at_midnight():
 
 def test_number_only_rows_that_tie_after_rounding_still_line_up():
     assert results_match([(1.04, 5), (1.0, 9)], [(1.0, 5), (1.0, 9)])
+
+
+def test_label_patterns():
+    expected = [("~thar|true", 38.32), ("~other|false", 18.39)]
+    assert results_match(expected, [("Other hauliers on Thar lanes", 18.39), ("Thar Transport Services", 38.32)])
+    assert results_match(expected, [(True, 38.32), (False, 18.39)])
+    assert not results_match(expected, [("Thar", 18.39), ("Others", 38.32)])  # right figures, wrong labels
+
+
+def test_two_patterns_may_match_one_combined_column():
+    expected = [("~Mumbai", "~Panaji", 83)]
+    assert results_match(expected, [("Mumbai DC to Panaji", 83)])
+    assert results_match(expected, [("Mumbai DC", "Panaji", 83)])
+    assert not results_match(expected, [("Mumbai DC", "Nagpur", 83)])
+
+
+def test_month_pattern_accepts_common_formats():
+    for label in ("2026-08", date(2026, 8, 1), "August 2026", "Aug 2026", 8):
+        assert results_match([("~^(2026-08|August|Aug\\b|8$)", 1)], [(label, 1)]), label

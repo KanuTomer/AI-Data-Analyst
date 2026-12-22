@@ -2,7 +2,7 @@
 
     logiquery ask "question" [--trace]           answer one question
     logiquery dev                                run the 10 development questions
-    logiquery bench --config names --split tune  run and score the benchmark
+    logiquery --config names bench --split tune  run and score the benchmark (--set v2: harder)
     logiquery score eval/runs/<run>.jsonl        re-score a saved run (no model calls)
     logiquery report                             table of all scored runs
 """
@@ -90,7 +90,7 @@ def cmd_dev(args: argparse.Namespace) -> int:
 def cmd_bench(args: argparse.Namespace) -> int:
     llm = make_llm(args)
     print(f"Running config {args.config!r} on the {args.split} split with {getattr(llm, 'label', llm.model)}...")
-    path = benchmark.run_benchmark(llm, args.config, args.split, args.only)
+    path = benchmark.run_benchmark(llm, args.config, args.split, args.only, version=args.set)
     print(f"Saved {path.relative_to(benchmark.PROJECT_ROOT)}\n")
     summary = benchmark.score_run(path)
     print(benchmark.format_summary(summary))
@@ -136,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
 
     bench = sub.add_parser("bench", help="Run and score the benchmark with one config.")
     bench.add_argument("--split", choices=["tune", "holdout", "all"], default="tune")
+    bench.add_argument("--set", choices=list(benchmark.BENCHMARKS), default="v1",
+                       help="v1 is the published benchmark; v2 is harder. Default: v1.")
     bench.add_argument("--only", nargs="+", metavar="ID", help="Run only these question ids.")
     bench.add_argument("--min-accuracy", type=float, metavar="PCT",
                        help="Exit with an error if accuracy is below this percentage (for CI).")
