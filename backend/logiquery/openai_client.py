@@ -6,6 +6,9 @@ Two API modes:
                         are replayed with the tool outputs (stateless, store=False, encrypted
                         reasoning), so the model keeps its chain of thought between tool calls.
   chat                - Chat Completions. Luna only allows tools there with reasoning "none".
+
+LocalClient uses the same Chat Completions code for a model served on this computer by
+llama.cpp's llama-server, which speaks the same protocol.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import os
 import time
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 import openai
 
@@ -32,9 +36,11 @@ from .llm import (
 
 DEFAULT_MODEL = "gpt-6-luna"  # cheapest GPT-6 tier; override with OPENAI_MODEL or --model
 DEFAULT_API = "responses"
+LOCAL_MAX_OUTPUT_TOKENS = 1_500  # a small model that starts repeating itself must not run on for minutes
 # "low" follows OpenAI's GPT-6 guide ("start with low"). On this benchmark none, low and
 # medium all scored 29-30/30 at similar cost (README, "Tuning gpt-6-luna").
 DEFAULT_REASONING = "low"
+DEFAULT_LOCAL_URL = "http://127.0.0.1:8080/v1"  # llama-server's default address
 REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 
 
@@ -61,14 +67,36 @@ class OpenAIClient:
         # With a deadline, _call() does its own short retry instead of the SDK's long ones.
         client = self._client if deadline is None else self._client.with_options(max_retries=0)
         if self.api == "chat":
-            specs = [{"type": "function",
-                      "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
-                     for t in tools]
-            return OpenAIConversation(client, self.model, system_prompt, specs, deadline)
+            return OpenAIConversation(client, self.model, system_prompt, _chat_specs(tools), deadline)
         specs = [{"type": "function", "name": t.name, "description": t.description,
                   "parameters": t.parameters, "strict": False} for t in tools]
         return OpenAIResponsesConversation(client, self.model, system_prompt, specs,
                                            self.reasoning_effort, deadline)
+
+
+class LocalClient:
+    """A model running on this computer. Only for local use: the deployed app has no such server."""
+
+    def __init__(self, model: str | None = None, base_url: str | None = None):
+        self.model = model or os.getenv("LOCAL_MODEL") or "local"
+        self.base_url = base_url or os.getenv("LOCAL_LLM_URL") or DEFAULT_LOCAL_URL
+        host = urlsplit(self.base_url).hostname
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise LLMError(f"LOCAL_LLM_URL must point to this computer, got {host!r}.")
+        self.label = f"{self.model} (local, {self.base_url})"
+        # No key is needed; the SDK insists on a value. The first call also reads the long prompt.
+        self._client = openai.OpenAI(api_key="not-needed", base_url=self.base_url, max_retries=0, timeout=300.0)
+
+    def start(self, system_prompt: str, tools: list[ToolSpec], deadline: float | None = None):
+        # Always the most likely word, so that repeated runs differ as little as possible.
+        settings = {"temperature": 0, "max_tokens": LOCAL_MAX_OUTPUT_TOKENS,
+                    "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+        return LocalConversation(self._client, self.model, system_prompt, _chat_specs(tools), deadline, settings)
+
+
+def _chat_specs(tools: list[ToolSpec]) -> list[dict]:
+    return [{"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
+            for t in tools]
 
 
 def _call(create: Callable[..., Any], kwargs: dict[str, Any], deadline: float | None) -> Any:
@@ -146,8 +174,10 @@ class OpenAIConversation:
     """Chat Completions (tools only with reasoning 'none' on GPT-6 Luna)."""
 
     def __init__(self, client: openai.OpenAI, model: str, system_prompt: str,
-                 tools: list[dict], deadline: float | None):
+                 tools: list[dict], deadline: float | None, settings: dict[str, Any] | None = None):
         self._client, self._model, self._tools, self._deadline = client, model, tools, deadline
+        # gpt-6-luna allows tools on Chat Completions only without reasoning.
+        self._settings = settings or {"reasoning_effort": "none", "max_completion_tokens": MAX_OUTPUT_TOKENS}
         self._messages: list[dict] = [{"role": "system", "content": system_prompt}]
 
     def send_user(self, text: str) -> ModelTurn:
@@ -163,9 +193,7 @@ class OpenAIConversation:
     def _generate(self) -> ModelTurn:
         kwargs = {"model": self._model, "messages": self._messages, "tools": self._tools,
                   # "required" makes the model call a tool every turn, so it finishes via final_answer.
-                  "tool_choice": "required",
-                  # gpt-6-luna allows tools on Chat Completions only without reasoning.
-                  "reasoning_effort": "none", "max_completion_tokens": MAX_OUTPUT_TOKENS}
+                  "tool_choice": "required", **self._settings}
         response = _call(self._client.chat.completions.create, kwargs, self._deadline)
 
         if not response.choices:
@@ -178,3 +206,19 @@ class OpenAIConversation:
         u = response.usage
         usage = Usage(input_tokens=u.prompt_tokens if u else 0, output_tokens=u.completion_tokens if u else 0)
         return ModelTurn(text=message.content or "", tool_calls=calls, usage=usage)
+
+
+class LocalConversation(OpenAIConversation):
+    """A small model may ramble until it hits the length limit in the middle of a tool call.
+
+    llama-server reports that as a server error. It is the model's mistake, not an outage, so it
+    becomes a turn without a tool call and the agent asks once more, as it would for any model.
+    """
+
+    def _generate(self) -> ModelTurn:
+        try:
+            return super()._generate()
+        except LLMError as e:
+            if "Failed to parse tool call arguments" not in str(e):
+                raise
+            return ModelTurn(text="", tool_calls=[], usage=Usage())

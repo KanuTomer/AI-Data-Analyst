@@ -113,7 +113,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(prog="logiquery", description="Ask the LogiQuery agent questions.")
-    parser.add_argument("--provider", choices=["openai", "gemini"],
+    parser.add_argument("--provider", choices=["openai", "gemini", "local"],
                         help="LLM provider (default: LLM_PROVIDER in .env, else openai).")
     parser.add_argument("--model", help="Override the provider's default model for this run.")
     parser.add_argument("--reasoning", choices=REASONING_EFFORTS,

@@ -7,8 +7,16 @@ import openai
 import pytest
 
 from logiquery import openai_client
+from logiquery.agent import TOOLS
 from logiquery.llm import MAX_OUTPUT_TOKENS, LLMError, LLMTimeout, ToolCall, ToolResult
-from logiquery.openai_client import OpenAIClient, OpenAIConversation, OpenAIResponsesConversation
+from logiquery.openai_client import (
+    LOCAL_MAX_OUTPUT_TOKENS,
+    LocalClient,
+    OpenAIClient,
+    OpenAIConversation,
+    OpenAIResponsesConversation,
+)
+from logiquery.providers import create_llm
 
 CHAT_TOOLS = [{"type": "function", "function": {"name": "run_sql", "description": "", "parameters": {}}}]
 RESPONSES_TOOLS = [{"type": "function", "name": "run_sql", "description": "", "parameters": {}, "strict": False}]
@@ -177,3 +185,43 @@ def test_timeout_is_reported_as_out_of_time(clock):
         with_deadline(StubClient([openai.APITimeoutError(request=REQUEST)]), 160.0).send_user("q")
     with pytest.raises(LLMTimeout):  # nothing left: do not even call
         with_deadline(StubClient([]), 100.5).send_user("q")
+
+
+# ---------------------------------------------------------------- a model on this computer
+
+def test_local_model_gets_greedy_settings_and_no_openai_ones():
+    client = LocalClient(model="granite")
+    client._client = StubClient([completion(content="x")])
+    client.start("system", TOOLS).send_user("q")
+    req = client._client.requests[0]
+    assert (req["model"], req["temperature"], req["max_tokens"]) == ("granite", 0, LOCAL_MAX_OUTPUT_TOKENS)
+    assert req["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert req["tool_choice"] == "required" and [t["function"]["name"] for t in req["tools"]] == [t.name for t in TOOLS]
+    assert "reasoning_effort" not in req and "max_completion_tokens" not in req
+
+
+def test_local_model_never_sends_questions_to_another_computer(monkeypatch):
+    assert create_llm("local").base_url == "http://127.0.0.1:8080/v1"
+    monkeypatch.setenv("LOCAL_LLM_URL", "http://example.com/v1")
+    with pytest.raises(LLMError, match="this computer"):
+        create_llm("local")
+
+
+def test_local_model_needs_no_openai_key(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("LOCAL_MODEL", raising=False)
+    assert create_llm("local", model="granite").model == "granite"
+
+
+def test_local_model_cut_off_mid_call_gets_another_turn_but_an_outage_does_not():
+    def failure(text):
+        return openai.InternalServerError(text, response=httpx.Response(500, request=REQUEST), body=None)
+
+    client = LocalClient()
+    client._client = StubClient([failure("Failed to parse tool call arguments as JSON"), completion(content="x"),
+                                 failure("out of memory")])
+    convo = client.start("system", TOOLS)
+    assert convo.send_user("q").tool_calls == []
+    assert convo.send_user("again").text == "x"
+    with pytest.raises(LLMError):
+        convo.send_user("q")
