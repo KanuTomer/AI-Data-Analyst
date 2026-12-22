@@ -143,6 +143,8 @@ def _score_v2(q: dict[str, Any], rec: dict[str, Any]) -> tuple[bool, str]:
         if results_match(ref.rows, got.rows):
             if wrong := unsupported_numbers(q["question"], answer, got.rows):
                 return False, f"answer states figures its result does not support: {', '.join(wrong)}"
+            if (say := q.get("must_say")) and not re.search(say, answer, re.I | re.S):
+                return False, "does not correct the false claim in the question"
             return True, "result matches" + (f" ({accepted['reading']})" if "reading" in accepted else "")
     return False, "result differs"
 
@@ -248,7 +250,10 @@ def summarize(meta: dict[str, Any], records: list[dict[str, Any]], scores: list[
 
 def score_run(path: Path) -> dict[str, Any]:
     meta, records = read_run(path)
-    questions = {q["id"]: q for q in load_questions("all", path=BENCHMARKS[meta.get("benchmark", "v1")])}
+    version = meta.get("benchmark", "v1")
+    if version != "v1" and meta["benchmark_sha256"] != _sha256(BENCHMARKS[version]):
+        raise ValueError(f"{path.name} ran on an earlier draft of {BENCHMARKS[version].name}; its saved summary stands")
+    questions = {q["id"]: q for q in load_questions("all", path=BENCHMARKS[version])}
     scores = [score_record(questions[r["id"]], r) for r in records]
     # A run can stop early (quota, crash). Its missing questions count as wrong.
     done = {r["id"] for r in records}
@@ -281,13 +286,20 @@ def format_summary(s: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _version_label(s: dict[str, Any]) -> str:
+    version = s.get("benchmark", "v1")
+    if version == "v1":
+        return ""
+    return f" ({version})" if s["benchmark_sha256"] == _sha256(BENCHMARKS[version]) else f" ({version} draft)"
+
+
 def report_table(runs_dir: Path = RUNS_DIR) -> str:
     """Markdown table of every scored run, oldest first."""
     rows = ["| Config | Split | Model | Correct | Accuracy | First attempt | Refusals | Avg tokens | Avg latency |",
             "|---|---|---|---|---|---|---|---|---|"]
     for p in sorted(runs_dir.glob("*.summary.json")):
         s = json.loads(p.read_text(encoding="utf-8"))
-        rows.append(f"| {s['config']} | {s['split']}{' (v2)' if s.get('benchmark') == 'v2' else ''} | {s.get('model_label', s['model'])} "
+        rows.append(f"| {s['config']} | {s['split']}{_version_label(s)} | {s.get('model_label', s['model'])} "
                     f"| {s['correct']}/{s['n']} | {s['accuracy']}% "
                     f"| {s['first_attempt_accuracy']}% | {s['refusal_accuracy']}% | {s['avg_tokens']:,} "
                     f"| {s['avg_latency_s']} s |")
