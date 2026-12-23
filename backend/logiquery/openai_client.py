@@ -83,13 +83,20 @@ class LocalClient:
         host = urlsplit(self.base_url).hostname
         if host not in ("127.0.0.1", "localhost", "::1"):
             raise LLMError(f"LOCAL_LLM_URL must point to this computer, got {host!r}.")
-        self.label = f"{self.model} (local, {self.base_url})"
+        # 0 always picks the most likely word, so that repeated runs differ as little as possible.
+        raw = os.getenv("LOCAL_TEMPERATURE") or "0"
+        try:
+            self.temperature = float(raw)
+        except ValueError:
+            self.temperature = -1.0
+        if not 0 <= self.temperature <= 2:
+            raise LLMError(f"LOCAL_TEMPERATURE must be a number from 0 to 2, got {raw!r}.")
+        self.label = f"{self.model} (local, {self.base_url}, temperature {self.temperature:g})"
         # No key is needed; the SDK insists on a value. The first call also reads the long prompt.
         self._client = openai.OpenAI(api_key="not-needed", base_url=self.base_url, max_retries=0, timeout=300.0)
 
     def start(self, system_prompt: str, tools: list[ToolSpec], deadline: float | None = None):
-        # Always the most likely word, so that repeated runs differ as little as possible.
-        settings = {"temperature": 0, "max_tokens": LOCAL_MAX_OUTPUT_TOKENS,
+        settings = {"temperature": self.temperature, "max_tokens": LOCAL_MAX_OUTPUT_TOKENS,
                     "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
         return LocalConversation(self._client, self.model, system_prompt, _chat_specs(tools), deadline, settings)
 

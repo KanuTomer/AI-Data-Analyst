@@ -200,6 +200,19 @@ def test_local_model_gets_greedy_settings_and_no_openai_ones():
     assert "reasoning_effort" not in req and "max_completion_tokens" not in req
 
 
+def test_local_temperature_can_be_set_and_is_recorded(monkeypatch):
+    monkeypatch.setenv("LOCAL_TEMPERATURE", "1.0")
+    client = LocalClient(model="granite")
+    client._client = StubClient([completion(content="x")])
+    client.start("system", TOOLS).send_user("q")
+    assert client._client.requests[0]["temperature"] == 1.0
+    assert "temperature 1" in client.label
+    for bad in ("hot", "3", "nan"):
+        monkeypatch.setenv("LOCAL_TEMPERATURE", bad)
+        with pytest.raises(LLMError):
+            LocalClient()
+
+
 def test_local_model_never_sends_questions_to_another_computer(monkeypatch):
     assert create_llm("local").base_url == "http://127.0.0.1:8080/v1"
     monkeypatch.setenv("LOCAL_LLM_URL", "http://example.com/v1")
