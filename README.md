@@ -23,7 +23,7 @@ Ask a logistics question in plain English and get back an answer, a result table
 
 **Built with** Python, FastAPI, PostgreSQL, sqlglot, React, TypeScript, Vite, Playwright, PyTorch, PEFT and llama.cpp. Current version: `0.9.0`.
 
-**Contents:** [Architecture](#architecture) · [How the agent works](#how-the-agent-works) · [The data](#the-data) · [Security](#security-defence-in-depth) · [Evaluation](#evaluation) · [Testing and CI](#testing-and-ci) · [Deployment](#deployment) · [Setup](#setup) · [Roadmap](#roadmap)
+**Contents:** [Architecture](#architecture) · [How the agent works](#how-the-agent-works) · [The data](#the-data) · [Security](#security-defence-in-depth) · [Evaluation](#evaluation) · [Testing and CI](#testing-and-ci) · [Deployment](#deployment) · [Setup](#setup) · [Roadmap](#roadmap) · [Licence](#licence)
 
 The same agent also runs from the command line:
 
@@ -264,3 +264,6 @@ Sanity-check the data: `psql "postgresql://postgres:postgres@localhost:5433/logi
 - [x] A harder second benchmark, with a held-out split
 - [x] A fine-tuned small model, compared with the paid one
 - [ ] Next: a public dataset (Olist) and follow-up questions
+
+## Licence
+Released under the [MIT licence](LICENSE). Granite 4.2 3B, the model fine-tuned here, is not part of this repository and has its own licence (Apache 2.0).
