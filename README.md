@@ -2,13 +2,30 @@
 
 [![CI](https://github.com/KanuTomer/AI-Data-Analyst/actions/workflows/ci.yml/badge.svg)](https://github.com/KanuTomer/AI-Data-Analyst/actions/workflows/ci.yml)
 
-Ask a logistics question in plain English and get back an answer, a result table, and the SQL that produced it. A tool-calling LLM agent writes the SQL, and every query passes through a layered safety tool before it reaches the database.
+Ask a logistics question in plain English and get back an answer, a result table, and the SQL that produced it. An LLM agent writes the SQL, and every query passes through a layered safety tool before it reaches the database.
 
-**Live demo: https://logiquery.vercel.app.** It runs on synthetic data, and answers are AI-generated, so they can be wrong. The API is on a free tier that sleeps when idle, so the first question after a quiet spell can take up to a minute.
+**Try it: https://logiquery.vercel.app.** The API sleeps when idle, so the first question can take up to a minute. The data is synthetic, and answers are AI-generated, so they can be wrong.
 
-> Status: `0.9.0`. All six weeks of the plan are done: database, safe query tool, agent loop, benchmark, web app, and tests, CI and deployment.
+![The LogiQuery page: example questions on the left, an answer with its result table on the right](docs/screenshot.png)
 
-**Result:** on 20 held-out benchmark questions, execution accuracy went from **25%** (the model sees only table names) to **100%** (data dictionary, worked examples, self-repair and per-table schema lookup). The result is the same on two models, OpenAI `gpt-6-luna` and Google `gemini-3.5-flash-lite`. On a second, harder benchmark the same agent scores **74%** held-out, which leaves room to measure improvements. A 3-billion-parameter open model that I [fine-tuned on a laptop](#a-small-model-fine-tuned-on-a-laptop) went from 48% to **85%** on the first benchmark and from 1% to **26%** on the harder one. The [evaluation section](#evaluation) shows each step and its limits.
+## Highlights
+| Held-out questions, never tuned against | First benchmark (20) | Harder benchmark (30) |
+|---|---|---|
+| GPT-6 Luna, table names only | 25% | not run |
+| **GPT-6 Luna, full agent (the live demo)** | **100%** | **74%** |
+| Granite 4.2 3B, an open model running on a laptop | 48% | 1% |
+| **The same model after I fine-tuned it** | **85%** | **26%** |
+
+- **Tested on 110 questions.** The agent's SQL is run and its result compared with a hand-written reference; refusals are checked too. The [evaluation](#evaluation) shows what each design step adds, and its limits.
+- **Several safety layers.** A SQL validator, size caps, a timeout and a read-only database role [sit between the model and the data](#security-defence-in-depth). Even if the validator is bypassed, the database refuses any write.
+- **Fine-tuned on a 6 GB laptop GPU.** The [comparison](#a-small-model-fine-tuned-on-a-laptop) reports where the small model still fails. The [guide](finetune/README.md) explains the method from the basics.
+- **Cheap to run.** The live model costs under $0.001 per question.
+
+**Built with** Python, FastAPI, PostgreSQL, sqlglot, React, TypeScript, Vite, Playwright, PyTorch, PEFT and llama.cpp. Current version: `0.9.0`.
+
+**Contents:** [Architecture](#architecture) · [How the agent works](#how-the-agent-works) · [The data](#the-data) · [Security](#security-defence-in-depth) · [Evaluation](#evaluation) · [Testing and CI](#testing-and-ci) · [Deployment](#deployment) · [Setup](#setup) · [Roadmap](#roadmap)
+
+The same agent also runs from the command line:
 
 ```text
 > logiquery ask "Which transporter has the highest late-delivery rate?"
@@ -18,8 +35,6 @@ Ask a logistics question in plain English and get back an answer, a result table
 gpt-6-luna | 3 model calls, 1 queries (0 failed) | 5,157 tokens | 4.4 s
 ```
 
-![The LogiQuery page: example questions on the left, an answer with its result table on the right](docs/screenshot.png)
-
 ## Architecture
 Every database query passes through the safe query tool. The model only ever asks for actions.
 
@@ -27,11 +42,11 @@ Every database query passes through the safe query tool. The model only ever ask
 flowchart LR
     UI["React chat page<br/>(Vercel)"] -->|"POST /api/ask"| API["FastAPI + rate limits<br/>(Render)"]
     API --> Agent["Agent loop<br/>describe_tables · run_sql · final_answer"]
-    Agent <-->|"tool calls"| LLM["LLM<br/>gpt-6-luna or Gemini"]
+    Agent <-->|"tool calls"| LLM["LLM<br/>gpt-6-luna, Gemini or a local model"]
     Agent --> Safe["Safe query tool<br/>parse · SELECT only · row cap · timeout"]
     Safe -->|"read-only role"| DB[("PostgreSQL<br/>(Neon)")]
     Safe --> Log["Query and question logs"]
-    Bench["Benchmark harness<br/>50 questions"] --> Agent
+    Bench["Benchmark harness<br/>110 questions"] --> Agent
     Bench -->|"reference SQL"| DB
 ```
 
@@ -43,7 +58,7 @@ An LLM in a loop with three tools. The model only asks for actions, and this cod
 3. `run_sql`: runs one query through the safe query tool. If it fails, the error goes back to the model, which repairs the SQL (**self-repair**). After 3 failed queries the agent stops and says it could not answer. Each question is also limited to 10 model calls, 8 queries, 40,000 tokens and, in the web app, 60 seconds.
 4. `final_answer`: the model must finish with a status (`answered`, `cannot_answer` or `refused`), a short answer, and the SQL behind it. The user sees that SQL's result. An answer that no working query supports is sent back once, then reported as not answered.
 
-The model is behind a provider-neutral interface ([`llm.py`](backend/logiquery/llm.py)). There are adapters for OpenAI ([`openai_client.py`](backend/logiquery/openai_client.py), the default) and Gemini ([`gemini_client.py`](backend/logiquery/gemini_client.py)). The OpenAI adapter uses the Responses API with reasoning on, as OpenAI's GPT-6 Luna docs recommend for tool use. Each turn's encrypted reasoning is passed back with the tool results, so the model keeps its line of thought between tool calls, and nothing is stored at OpenAI (`store=False`). The tests use a scripted fake model, so the loop, retries and stop conditions are tested with no API cost. Every question is logged to `logs/agent.jsonl`, and every SQL attempt to `logs/queries.jsonl`, linked by a question ID. On the live demo these files last only until the free server restarts.
+The model is behind a provider-neutral interface ([`llm.py`](backend/logiquery/llm.py)). There are adapters for OpenAI ([`openai_client.py`](backend/logiquery/openai_client.py), the default), Gemini ([`gemini_client.py`](backend/logiquery/gemini_client.py)) and a model running on your own computer. The OpenAI adapter uses the Responses API with reasoning on, as OpenAI's GPT-6 Luna docs recommend for tool use. Each turn's encrypted reasoning is passed back with the tool results, so the model keeps its line of thought between tool calls, and nothing is stored at OpenAI (`store=False`). The tests use a scripted fake model, so the loop, retries and stop conditions are tested with no API cost. Every question is logged to `logs/agent.jsonl`, and every SQL attempt to `logs/queries.jsonl`, linked by a question ID. On the live demo these files last only until the free server restarts.
 
 ## The data
 Synthetic data for a tyre distribution network in India: 20 distribution centres, 15 transporters, 150 routes, 400 customers, 50,000 orders and shipments, and about 5,000 free-text shipment notes. All names are fictional and no company data is used. The generator is deterministic (`--seed`), so benchmark answers stay stable. It also plants patterns to find: transporter reliability differs, North-East routes and the monsoon months run late more often, demand peaks in October and November, and a few shipments are stuck in transit.
@@ -220,7 +235,7 @@ Start the API and the front end in two terminals, then open http://localhost:517
 cd frontend; npm install; npm run dev
 ```
 
-You type a question, or pick an example. The answer appears in plain English above its result table, with the SQL one click away. Refusals, questions the data can't answer, failures, rate limits and a sleeping server each get their own explanation, and a running question can be cancelled. The page works with the keyboard and a screen reader, and in light and dark mode. The API ([`api.py`](backend/logiquery/api.py)) has `POST /api/ask` and `GET /api/health`. In development Vite forwards `/api` to port 8000. Every question is logged to `logs/agent.jsonl` with `question_id: "web"`.
+You type a question, or pick an example. The answer appears in plain English above its result table, with the SQL one click away. Refusals, questions the data can't answer, failures, rate limits and a sleeping server each get their own explanation, and a running question can be cancelled. The page works with the keyboard and a screen reader, and in light and dark mode. The API ([`api.py`](backend/logiquery/api.py)) has `POST /api/ask` and `GET /api/health`. In development Vite forwards `/api` to port 8000. Every question is logged to `logs/agent.jsonl` with its own ID, which also marks the queries it ran.
 
 ### Command line
 Ask a question, run the 10 development questions, or run the benchmark:
