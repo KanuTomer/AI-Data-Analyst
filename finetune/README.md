@@ -1,8 +1,10 @@
 # Fine-tuning a small model for LogiQuery
 
 Can an open 3-billion-parameter model, fine-tuned on a laptop, write SQL for this database as well as
-the paid model the app uses? This folder holds the training data, the script that makes it and the
-training script. Results go in the main README once the comparison has been run.
+the paid model the app uses? Not quite: on held-out questions it went from 48% to 85% on the first
+benchmark (paid model: 100%) and from 1% to 26% on the harder one (74%). The
+[main README](../README.md#a-small-model-fine-tuned-on-a-laptop) has the full comparison. This folder
+holds the training data, the script that makes it and the training script.
 
 **The live demo does not use this model.** It runs only on a computer with a suitable GPU.
 
@@ -59,8 +61,8 @@ this database's vocabulary and conventions, so a good score here says nothing ab
 
 ## Training
 
-Measured on an RTX 4050 Laptop GPU (6 GB): 5.3 GB at peak, about 460 tokens a second, **about 4 hours**
-for two epochs. It uses its own environment, so the app's dependencies stay small:
+Measured on an RTX 4050 Laptop GPU (6 GB): about 466 tokens a second and **4 h 12 min** for two epochs.
+Memory peaked at 6.06 GB, the card's limit, so close other programs that use the GPU. It uses its own environment, so the app's dependencies stay small:
 
 ```powershell
 py -3.11 -m venv .venv-train
@@ -79,6 +81,24 @@ The loss counts only what the model must write itself, not the prompt, the quest
 results. The script works offline: by default the transformers library downloads and runs extra GPU
 code while it loads a model, and that is switched off.
 
+### What happened
+
+| Update (of 297) | Loss, question types never trained on | Loss, familiar types | Tune score, first / v2 (of 30) |
+|---|---|---|---|
+| 0 | 0.646 | 0.622 | 13 / 0 |
+| 74 | **0.200** | 0.043 | 23 / 9 |
+| 148 | 0.206 | 0.012 | **24** / 9 |
+| 222 | 0.233 | 0.010 | 23 / 9 |
+| 297 | 0.250 | 0.008 | 23 / 8 |
+
+The gap between the two loss columns is overfitting: after the first quarter the model got better only
+at patterns it had already seen. A second epoch was not worth the time. The scores differ by too little
+to rank the checkpoints, so update 148 was picked simply for the highest tune total.
+
+When a query failed, the model tended to send the same broken query again, because always taking the
+likeliest word gives the same answer to nearly the same input. A little randomness (temperature 0.3)
+helped slightly: 25 / 9 and 25 / 12 in two runs, against 25 / 9 and 25 / 10 at 0.7.
+
 ## Running the model
 
 [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server` serves the model on this computer
@@ -86,10 +106,12 @@ with the same kind of API as OpenAI's, so the app needs only a different address
 SQL validator and the read-only database role are the same as for any other model.
 
 ```powershell
-python convert_lora_to_gguf.py --base models\granite-4.2-3b --outtype f16 --outfile models\gguf\logiquery-lora.gguf models\adapter
-llama-server -m models\gguf\granite-4.2-3b-Q4_K_M.gguf --lora models\gguf\logiquery-lora.gguf -c 12288 -np 1 -ngl 99
+python convert_lora_to_gguf.py --base models\granite-4.2-3b --outtype f16 --outfile models\gguf\logiquery-lora.gguf models\adapter\update-148
+llama-server -m models\gguf\granite-4.2-3b-Q4_K_M.gguf --lora models\gguf\logiquery-lora.gguf --top-p 0.95 --top-k 0 --min-p 0 -c 12288 -np 1 -ngl 99
+$env:LOCAL_TEMPERATURE = "0.3"
 logiquery --provider local --model granite-4.2-3b-tuned --config self_repair ask "Which hub ships the most tractor tyres?"
 ```
 
-Leave out `--lora` to run the original model. Both use the same 4-bit file, prompt and settings, so the
-adapter is the only difference between "before" and "after".
+Leave out `--lora` to run the original model, and set the temperature to 1, which is what IBM recommends
+and what the "before" scores use. The 4-bit file and the prompt are the same for both. The trained
+adapter is not in the repository; the commands above rebuild it.
